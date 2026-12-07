@@ -4,6 +4,8 @@ Claude Pro (Claude Code CLI), ChatGPT Plus (Codex CLI), Google AI Pro (Antigravi
 
 별도의 API 키나 설정 파일 없이, 각 CLI의 기존 로그인 인증을 자동으로 재사용합니다.
 
+![AI Usage Monitor Preview](assets/preview.png)
+
 ## 설치
 
 Python 3.10 이상이 필요합니다. (Linux / macOS 권장, Windows는 WSL2 권장)
@@ -61,7 +63,7 @@ ai-usage -p gpt -p gemini
 ```
 
 ## 데이터 소스 (Zero-config)
-- **Claude**: `~/.claude/.credentials.json` → Anthropic OAuth Usage API
+- **Claude**: `~/.claude/.credentials.json` (macOS는 Keychain `Claude Code-credentials`) → Anthropic OAuth Usage API
 - **GPT (Codex)**: `~/.codex/auth.json` → ChatGPT Usage API
 - **Antigravity (Gemini & 3P)**: `agy usage --json`
 
