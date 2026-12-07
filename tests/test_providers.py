@@ -34,8 +34,10 @@ from ai_usage_monitor.providers.claude import fetch_claude_usage, parse_claude_p
 from ai_usage_monitor.providers.codex import parse_codex_payload
 from ai_usage_monitor.ui import (
     _compute_vertical_layout,
+    _parse_escape_sequence,
     _read_watch_key,
     build_report_renderable,
+    build_watch_frame,
     format_reset_time,
     format_tokens,
     render_gauge,
@@ -627,15 +629,63 @@ class ProviderParsingTests(unittest.TestCase):
         self.assertLess(h_short, 8)
         self.assertGreaterEqual(h_short, 3)
 
-        # Escape sequences like mouse wheel scroll (\x1b[A) must be drained and return None (not '[')
+        # Escape sequences translate to scroll actions (and never leak '[' into shortcuts)
+        self.assertEqual(_parse_escape_sequence("[A"), "SCROLL_UP")
+        self.assertEqual(_parse_escape_sequence("[B"), "SCROLL_DOWN")
+        self.assertEqual(_parse_escape_sequence("[5~"), "PAGE_UP")
+        self.assertEqual(_parse_escape_sequence("[6~"), "PAGE_DOWN")
+        self.assertEqual(_parse_escape_sequence("[<64;10;5M"), "WHEEL_UP")
+        self.assertEqual(_parse_escape_sequence("[<65;10;5M"), "WHEEL_DOWN")
+        self.assertIsNone(_parse_escape_sequence("[<0;10;5M"))
+
         fake_in = io.StringIO("\x1b[At")
         with patch("ai_usage_monitor.ui.sys.stdin", fake_in):
             with patch(
                 "ai_usage_monitor.ui.select.select",
                 side_effect=[([fake_in], [], []), ([fake_in], [], []), ([fake_in], [], []), ([fake_in], [], [])],
             ):
-                self.assertIsNone(_read_watch_key(0.0))
+                self.assertEqual(_read_watch_key(0.0), "SCROLL_UP")
                 self.assertEqual(_read_watch_key(0.0), "t")
+
+        # Scrollable watch viewport activates when terminal height is smaller than report
+        from rich.console import Console
+
+        short_console = Console(width=90, height=20, force_terminal=False, record=True)
+        _, offset0, max_scroll = build_watch_frame(
+            report,
+            seconds_left=45,
+            refreshing=False,
+            chart_window="1h",
+            chart_metric="cost",
+            console=short_console,
+            scroll_offset=0,
+        )
+        self.assertEqual(offset0, 0)
+        self.assertGreater(max_scroll, 0)
+
+        _, clamped_offset, _ = build_watch_frame(
+            report,
+            seconds_left=45,
+            refreshing=False,
+            chart_window="1h",
+            chart_metric="cost",
+            console=short_console,
+            scroll_offset=999,
+        )
+        self.assertEqual(clamped_offset, max_scroll)
+
+        tall_console = Console(width=90, height=70, force_terminal=False, record=True)
+        _, offset_tall, max_scroll_tall = build_watch_frame(
+            report,
+            seconds_left=45,
+            refreshing=False,
+            chart_window="1h",
+            chart_metric="cost",
+            console=tall_console,
+            scroll_offset=5,
+        )
+        self.assertEqual(offset_tall, 0)
+        self.assertEqual(max_scroll_tall, 0)
 
 
 if __name__ == "__main__":

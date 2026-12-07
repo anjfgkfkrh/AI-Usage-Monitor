@@ -6,10 +6,11 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from rich.console import Console, Group
+from rich.console import Console, ConsoleOptions, Group, RenderResult
 from rich.live import Live
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.segment import Segment
 from rich.table import Table
 from rich.text import Text
 
@@ -464,7 +465,13 @@ def print_report(
     )
 
 
-def _make_watch_footer(seconds_left: int, refreshing: bool = False) -> Text:
+def _make_watch_footer(
+    seconds_left: int,
+    refreshing: bool = False,
+    *,
+    scroll_offset: int = 0,
+    max_scroll: int = 0,
+) -> Text:
     text = Text()
     if refreshing:
         text.append("Refreshing...", style="bold yellow")
@@ -472,6 +479,9 @@ def _make_watch_footer(seconds_left: int, refreshing: bool = False) -> Text:
         text.append("Auto-refresh: 1m", style="dim")
         text.append("  |  ", style="dim")
         text.append(f"Next: {seconds_left}s", style="cyan")
+    if max_scroll > 0:
+        text.append("  |  ", style="dim")
+        text.append(f"↑↓ {scroll_offset}/{max_scroll}", style="bold cyan")
     text.append("  |  ", style="dim")
     text.append("[t]", style="bold white")
     text.append(" 단위  ", style="dim")
@@ -484,22 +494,130 @@ def _make_watch_footer(seconds_left: int, refreshing: bool = False) -> Text:
     return text
 
 
+class _ScrollableViewport:
+    """Renders a vertical slice of pre-rendered Rich lines with a pinned bottom footer."""
+
+    def __init__(self, lines: list[list[Segment]], footer: Text) -> None:
+        self._lines = lines
+        self._footer = footer
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        for line in self._lines:
+            yield from line
+            yield Segment.line()
+        yield self._footer
+
+
+def build_watch_frame(
+    report: UsageReport,
+    *,
+    seconds_left: int,
+    refreshing: bool,
+    chart_window: str,
+    chart_metric: str,
+    console: Console,
+    scroll_offset: int,
+) -> tuple[Panel | _ScrollableViewport, int, int]:
+    """Build a watch-mode frame, enabling vertical scrolling if content exceeds terminal height.
+
+    Returns (renderable, clamped_scroll_offset, max_scroll).
+    """
+    full_panel_with_footer = build_report_renderable(
+        report,
+        _make_watch_footer(seconds_left, refreshing=refreshing),
+        chart_window=chart_window,
+        chart_metric=chart_metric,
+        console_width=console.width,
+        console_height=None,
+    )
+    render_opts = console.options.update(width=console.width)
+    full_lines = console.render_lines(full_panel_with_footer, render_opts, pad=True)
+
+    if len(full_lines) <= console.height:
+        return full_panel_with_footer, 0, 0
+
+    # Content is taller than terminal: render full body without footer, slice viewport, pin footer
+    body_panel = build_report_renderable(
+        report,
+        None,
+        chart_window=chart_window,
+        chart_metric=chart_metric,
+        console_width=console.width,
+        console_height=None,
+    )
+    body_lines = console.render_lines(body_panel, render_opts, pad=True)
+    viewport_height = max(1, console.height - 1)
+    max_scroll = max(0, len(body_lines) - viewport_height)
+    clamped = max(0, min(scroll_offset, max_scroll))
+    visible = body_lines[clamped : clamped + viewport_height]
+    footer = _make_watch_footer(
+        seconds_left,
+        refreshing=refreshing,
+        scroll_offset=clamped,
+        max_scroll=max_scroll,
+    )
+    return _ScrollableViewport(visible, footer), clamped, max_scroll
+
+
+def _parse_escape_sequence(seq: str) -> str | None:
+    """Translate ANSI escape sequences (arrows, page keys, mouse wheel) into scroll actions."""
+    if seq in ("[A", "OA"):
+        return "SCROLL_UP"
+    if seq in ("[B", "OB"):
+        return "SCROLL_DOWN"
+    if seq == "[5~":
+        return "PAGE_UP"
+    if seq == "[6~":
+        return "PAGE_DOWN"
+    if seq in ("[H", "OH", "[1~"):
+        return "SCROLL_TOP"
+    if seq in ("[F", "OF", "[4~"):
+        return "SCROLL_BOTTOM"
+    # SGR mouse wheel: \x1b[<64;col;rowM (up) / \x1b[<65;col;rowM (down)
+    if seq.startswith("[<") and seq.endswith(("M", "m")):
+        code_str = seq[2:-1].split(";", 1)[0]
+        if code_str == "64":
+            return "WHEEL_UP"
+        if code_str == "65":
+            return "WHEEL_DOWN"
+    return None
+
+
 def _read_watch_key(timeout: float = 0.5) -> str | None:
-    """Read a single key from stdin, ignoring ANSI escape sequences (arrows, mouse scroll)."""
+    """Read a single key or scroll event from stdin."""
     ready, _, _ = select.select([sys.stdin], [], [], timeout)
     if not ready:
         return None
     ch = sys.stdin.read(1)
     if ch == "\x1b":
-        # Drain full escape sequence (e.g. \x1b[A, \x1b[B, \x1b[<64;...M) so '[' never triggers shortcuts
+        seq_chars: list[str] = []
         while True:
             more, _, _ = select.select([sys.stdin], [], [], 0.005)
             if not more:
                 break
             nxt = sys.stdin.read(1)
-            if nxt not in ("[", "O") and 0x40 <= ord(nxt) <= 0x7E:
+            seq_chars.append(nxt)
+            seq_so_far = "".join(seq_chars)
+            # Legacy X10 mouse event (\x1b[M + 3 bytes: button, x, y)
+            if seq_so_far == "[M":
+                extra: list[str] = []
+                for _ in range(3):
+                    m2, _, _ = select.select([sys.stdin], [], [], 0.005)
+                    if not m2:
+                        break
+                    extra.append(sys.stdin.read(1))
+                if extra:
+                    btn = ord(extra[0])
+                    if btn == 96:
+                        return "WHEEL_UP"
+                    if btn == 97:
+                        return "WHEEL_DOWN"
+                return None
+            if len(seq_chars) >= 2 and 0x40 <= ord(nxt) <= 0x7E:
                 break
-        return None
+            if len(seq_chars) > 24:
+                break
+        return _parse_escape_sequence("".join(seq_chars))
     return ch
 
 
@@ -517,8 +635,10 @@ def run_watch_mode(
     is_tty = sys.stdin.isatty()
     old_settings = None
     termios_mod = None
+    mouse_enabled = False
     active_window = chart_window
     active_metric = chart_metric
+    scroll_offset = 0
 
     if is_tty:
         try:
@@ -529,6 +649,10 @@ def run_watch_mode(
             fd = sys.stdin.fileno()
             old_settings = termios.tcgetattr(fd)
             tty.setcbreak(fd)
+            # Enable SGR mouse wheel reporting so mouse scroll works across terminals
+            sys.stdout.write("\x1b[?1000h\x1b[?1006h")
+            sys.stdout.flush()
+            mouse_enabled = True
         except Exception:
             is_tty = False
 
@@ -538,15 +662,18 @@ def run_watch_mode(
         next_refresh = now_mono + interval
         next_local_refresh = now_mono + local_refresh_interval
 
+        frame, scroll_offset, max_scroll = build_watch_frame(
+            report,
+            seconds_left=interval,
+            refreshing=False,
+            chart_window=active_window,
+            chart_metric=active_metric,
+            console=target,
+            scroll_offset=scroll_offset,
+        )
+
         with Live(
-            build_report_renderable(
-                report,
-                _make_watch_footer(interval),
-                chart_window=active_window,
-                chart_metric=active_metric,
-                console_width=target.width,
-                console_height=target.height,
-            ),
+            frame,
             console=target,
             screen=True,
             auto_refresh=False,
@@ -565,7 +692,24 @@ def run_watch_mode(
                 if key in ("q", "Q", "\x03"):
                     break
 
-                if key in ("t", "T", "]"):
+                page_step = max(3, (target.height - 1) // 2)
+                if key in ("SCROLL_UP", "k", "K"):
+                    scroll_offset = max(0, scroll_offset - 1)
+                elif key in ("SCROLL_DOWN", "j", "J"):
+                    scroll_offset = min(max_scroll, scroll_offset + 1)
+                elif key == "WHEEL_UP":
+                    scroll_offset = max(0, scroll_offset - 3)
+                elif key == "WHEEL_DOWN":
+                    scroll_offset = min(max_scroll, scroll_offset + 3)
+                elif key == "PAGE_UP":
+                    scroll_offset = max(0, scroll_offset - page_step)
+                elif key == "PAGE_DOWN":
+                    scroll_offset = min(max_scroll, scroll_offset + page_step)
+                elif key in ("SCROLL_TOP", "g"):
+                    scroll_offset = 0
+                elif key in ("SCROLL_BOTTOM", "G"):
+                    scroll_offset = max_scroll
+                elif key in ("t", "T", "]"):
                     active_window = next_time_window(active_window, 1)
                 elif key == "[":
                     active_window = next_time_window(active_window, -1)
@@ -580,17 +724,16 @@ def run_watch_mode(
                 now_mono = time.monotonic()
                 timer_refresh = now_mono >= next_refresh
                 if manual_refresh or timer_refresh:
-                    live.update(
-                        build_report_renderable(
-                            report,
-                            _make_watch_footer(0, refreshing=True),
-                            chart_window=active_window,
-                            chart_metric=active_metric,
-                            console_width=target.width,
-                            console_height=target.height,
-                        ),
-                        refresh=True,
+                    frame, scroll_offset, max_scroll = build_watch_frame(
+                        report,
+                        seconds_left=0,
+                        refreshing=True,
+                        chart_window=active_window,
+                        chart_metric=active_metric,
+                        console=target,
+                        scroll_offset=scroll_offset,
                     )
+                    live.update(frame, refresh=True)
                     report = fetch_fn(manual_refresh)
                     now_mono = time.monotonic()
                     next_refresh = now_mono + interval
@@ -603,20 +746,25 @@ def run_watch_mode(
                         pass
                     next_local_refresh = now_mono + local_refresh_interval
 
-                live.update(
-                    build_report_renderable(
-                        report,
-                        _make_watch_footer(remaining),
-                        chart_window=active_window,
-                        chart_metric=active_metric,
-                        console_width=target.width,
-                        console_height=target.height,
-                    ),
-                    refresh=True,
+                frame, scroll_offset, max_scroll = build_watch_frame(
+                    report,
+                    seconds_left=remaining,
+                    refreshing=False,
+                    chart_window=active_window,
+                    chart_metric=active_metric,
+                    console=target,
+                    scroll_offset=scroll_offset,
                 )
+                live.update(frame, refresh=True)
     except KeyboardInterrupt:
         pass
     finally:
+        if mouse_enabled:
+            try:
+                sys.stdout.write("\x1b[?1006l\x1b[?1000l")
+                sys.stdout.flush()
+            except Exception:
+                pass
         if old_settings is not None and termios_mod is not None:
             try:
                 termios_mod.tcsetattr(sys.stdin.fileno(), termios_mod.TCSADRAIN, old_settings)
