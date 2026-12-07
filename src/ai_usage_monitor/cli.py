@@ -11,6 +11,7 @@ from ai_usage_monitor.fetcher import (
     DEFAULT_CACHE_TTL_SECONDS,
     detect_available_providers,
     fetch_usage_report,
+    load_cached_usage_report,
     normalize_providers,
 )
 from ai_usage_monitor.local_stats import collect_local_usage_stats
@@ -86,11 +87,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(str(exc))
 
     if args.watch:
+        initial_force = [args.force]
+
+        def _stream_fetch(force: bool, on_start, on_done):
+            effective_force = force or initial_force[0]
+            initial_force[0] = False
+            return fetch_usage_report(
+                providers,
+                cache_ttl=0.0 if effective_force else DEFAULT_CACHE_TTL_SECONDS,
+                on_provider_start=on_start,
+                on_provider_done=on_done,
+            )
+
         run_watch_mode(
             fetch_fn=lambda force: fetch_usage_report(
                 providers,
                 cache_ttl=0.0 if force else DEFAULT_CACHE_TTL_SECONDS,
             ),
+            initial_report_fn=lambda: load_cached_usage_report(
+                providers,
+                cache_ttl=0.0 if args.force else DEFAULT_CACHE_TTL_SECONDS,
+            ),
+            stream_fetch_fn=_stream_fetch,
             refresh_local_fn=lambda: collect_local_usage_stats(
                 providers if providers else detect_available_providers()
             ),

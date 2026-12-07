@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -87,6 +87,70 @@ def normalize_providers(providers: Sequence[str] | None) -> list[str]:
     return selected
 
 
+def load_cached_usage_report(
+    providers: Sequence[str] | None = None,
+    cache_ttl: float = DEFAULT_CACHE_TTL_SECONDS,
+    cache_path: Path | None = None,
+    include_local_stats: bool = True,
+    local_stats_cache_path: Path | None = None,
+    home_dir: Path | None = None,
+) -> tuple[UsageReport, bool]:
+    """Load the latest on-disk cached groups without any network/CLI calls.
+
+    Returns (report, needs_refresh). Even expired cache entries are included so
+    watch mode can render immediately while a background refresh runs.
+    """
+    if providers:
+        targets = normalize_providers(providers)
+    else:
+        targets = detect_available_providers(home_dir=home_dir)
+
+    c_path = cache_path or default_report_cache_path()
+    now_ts = time.time()
+    now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+
+    cache_data = _load_report_cache(c_path)
+    cached_providers = cache_data.get("providers") if isinstance(cache_data.get("providers"), dict) else {}
+
+    ordered_groups: list[UsageGroup] = []
+    fresh_timestamps: list[float] = []
+    any_timestamps: list[float] = []
+    needs_refresh = False
+
+    for key in targets:
+        entry = cached_providers.get(key)
+        if isinstance(entry, dict):
+            entry_ts = float(entry.get("fetched_at") or 0.0)
+            raw_groups = entry.get("groups")
+            if isinstance(raw_groups, list) and raw_groups:
+                ordered_groups.extend(UsageGroup.from_dict(g) for g in raw_groups if isinstance(g, dict))
+                any_timestamps.append(entry_ts)
+                if cache_ttl > 0 and (now_ts - entry_ts) < cache_ttl:
+                    fresh_timestamps.append(entry_ts)
+                    continue
+        needs_refresh = True
+
+    report_dt = (
+        datetime.fromtimestamp(min(any_timestamps), tz=timezone.utc)
+        if any_timestamps
+        else now_dt
+    )
+    local_stats = (
+        collect_local_usage_stats(targets, home_dir=home_dir, cache_path=local_stats_cache_path)
+        if include_local_stats and targets
+        else {}
+    )
+    return (
+        UsageReport(
+            fetched_at=report_dt,
+            groups=ordered_groups,
+            cached=bool(any_timestamps),
+            local_stats=local_stats,
+        ),
+        needs_refresh and bool(targets),
+    )
+
+
 def fetch_usage_report(
     providers: Sequence[str] | None = None,
     cache_ttl: float = DEFAULT_CACHE_TTL_SECONDS,
@@ -94,6 +158,8 @@ def fetch_usage_report(
     include_local_stats: bool = True,
     local_stats_cache_path: Path | None = None,
     home_dir: Path | None = None,
+    on_provider_start: Callable[[list[str]], None] | None = None,
+    on_provider_done: Callable[[str, list[UsageGroup], datetime], None] | None = None,
 ) -> UsageReport:
     if providers:
         targets = normalize_providers(providers)
@@ -122,13 +188,29 @@ def fetch_usage_report(
         to_fetch.append(key)
 
     if to_fetch:
+        if on_provider_start is not None:
+            on_provider_start(list(to_fetch))
+
         if len(to_fetch) == 1:
             key = to_fetch[0]
-            results[key] = _FETCHERS[key]()
+            try:
+                results[key] = _FETCHERS[key]()
+            except Exception as exc:
+                results[key] = [
+                    UsageGroup(
+                        provider=key,
+                        group_id=key,
+                        name=key.capitalize(),
+                        error=f"예상치 못한 오류: {exc}",
+                    )
+                ]
+            if on_provider_done is not None:
+                on_provider_done(key, results[key], datetime.now(timezone.utc))
         else:
             with ThreadPoolExecutor(max_workers=len(to_fetch)) as executor:
-                futures = {key: executor.submit(_FETCHERS[key]) for key in to_fetch}
-                for key, fut in futures.items():
+                future_to_key = {executor.submit(_FETCHERS[key]): key for key in to_fetch}
+                for fut in as_completed(future_to_key):
+                    key = future_to_key[fut]
                     try:
                         results[key] = fut.result()
                     except Exception as exc:
@@ -140,6 +222,8 @@ def fetch_usage_report(
                                 error=f"예상치 못한 오류: {exc}",
                             )
                         ]
+                    if on_provider_done is not None:
+                        on_provider_done(key, results[key], datetime.now(timezone.utc))
 
         # Update cache with newly fetched providers that succeeded (no hard error)
         updated_cache = _load_report_cache(c_path)

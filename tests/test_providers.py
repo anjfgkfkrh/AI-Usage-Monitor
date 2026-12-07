@@ -694,6 +694,111 @@ class ProviderParsingTests(unittest.TestCase):
         self.assertEqual(offset_tall, 0)
         self.assertEqual(max_scroll_tall, 0)
 
+    def test_streaming_fetch_and_async_watch_helpers(self) -> None:
+        import os
+        import time
+        from unittest.mock import patch
+
+        from ai_usage_monitor.fetcher import fetch_usage_report, load_cached_usage_report
+        from ai_usage_monitor.models import UsageBucket, UsageGroup
+        from ai_usage_monitor.ui import (
+            _make_watch_footer,
+            _merge_provider_groups,
+            _read_watch_key,
+        )
+
+        # 1. Provider group merge always preserves claude -> codex -> antigravity order
+        g_agy = UsageGroup(provider="antigravity", group_id="agy", name="Antigravity", buckets=[])
+        g_claude = UsageGroup(provider="claude", group_id="claude", name="Claude", buckets=[])
+        g_codex = UsageGroup(provider="codex", group_id="codex", name="Codex", buckets=[])
+        merged = _merge_provider_groups([], "antigravity", [g_agy])
+        merged = _merge_provider_groups(merged, "codex", [g_codex])
+        merged = _merge_provider_groups(merged, "claude", [g_claude])
+        self.assertEqual([g.provider for g in merged], ["claude", "codex", "antigravity"])
+
+        # 2. Progress footer shows (done/total) when multiple providers are refreshing
+        self.assertIn("Refreshing (1/3)...", _make_watch_footer(0, refreshing=True, refresh_progress=(1, 3)).plain)
+        self.assertIn("Refreshing...", _make_watch_footer(0, refreshing=True, refresh_progress=(0, 1)).plain)
+
+        # 3. Wakeup pipe unblocks _read_watch_key immediately without waiting for full timeout
+        in_r, in_w = os.pipe()
+        wake_r, wake_w = os.pipe()
+        try:
+            os.write(wake_w, b"\x01")
+            t0 = time.monotonic()
+            key = _read_watch_key(timeout=1.0, fd=in_r, wake_fd=wake_r)
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(key)
+            self.assertLess(elapsed, 0.2)
+        finally:
+            for fd in (in_r, in_w, wake_r, wake_w):
+                os.close(fd)
+
+        # 4. Streaming fetch invokes on_provider_done as each provider completes (fast before slow)
+        def fast_claude() -> list[UsageGroup]:
+            return [
+                UsageGroup(
+                    provider="claude",
+                    group_id="claude",
+                    name="Claude",
+                    buckets=[UsageBucket(window="5h", label="5h Limit", used_percent=10.0)],
+                )
+            ]
+
+        def slow_agy() -> list[UsageGroup]:
+            time.sleep(0.08)
+            return [
+                UsageGroup(
+                    provider="antigravity",
+                    group_id="agy",
+                    name="Antigravity",
+                    buckets=[UsageBucket(window="5h", label="5h Limit", used_percent=20.0)],
+                )
+            ]
+
+        done_order: list[str] = []
+        started: list[list[str]] = []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = Path(tmpdir) / "usage_cache.json"
+            with patch.dict(
+                "ai_usage_monitor.fetcher._FETCHERS",
+                {"claude": fast_claude, "antigravity": slow_agy},
+            ):
+                report = fetch_usage_report(
+                    ["claude", "antigravity"],
+                    cache_ttl=0.0,
+                    cache_path=cache_path,
+                    include_local_stats=False,
+                    on_provider_start=lambda keys: started.append(keys),
+                    on_provider_done=lambda key, _groups, _dt: done_order.append(key),
+                )
+
+            self.assertEqual(started, [["claude", "antigravity"]])
+            self.assertEqual(done_order, ["claude", "antigravity"])
+            self.assertEqual([g.provider for g in report.groups], ["claude", "antigravity"])
+
+            # load_cached_usage_report returns cached groups immediately without network
+            cached_report, needs_refresh = load_cached_usage_report(
+                ["claude", "antigravity"],
+                cache_ttl=60.0,
+                cache_path=cache_path,
+                include_local_stats=False,
+            )
+            self.assertFalse(needs_refresh)
+            self.assertTrue(cached_report.cached)
+            self.assertEqual(len(cached_report.groups), 2)
+
+            # With cache_ttl=0.0, still returns cached groups for instant render, but marks needs_refresh=True
+            stale_report, needs_refresh_force = load_cached_usage_report(
+                ["claude", "antigravity"],
+                cache_ttl=0.0,
+                cache_path=cache_path,
+                include_local_stats=False,
+            )
+            self.assertTrue(needs_refresh_force)
+            self.assertEqual(len(stale_report.groups), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

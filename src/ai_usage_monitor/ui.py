@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import os
+import queue
 import select
 import sys
+import threading
 import time
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Any, Callable
 
 from rich.console import Console, ConsoleOptions, Group, RenderResult
 from rich.live import Live
@@ -26,6 +28,30 @@ from ai_usage_monitor.models import ProviderLocalStats, TokenWindowStats, UsageG
 BAR_WIDTH = 20
 WATCH_INTERVAL_SECONDS = 60
 LOCAL_GRAPH_REFRESH_SECONDS = 2.0
+_PROVIDER_ORDER: tuple[str, ...] = ("claude", "codex", "antigravity")
+
+
+def _merge_provider_groups(
+    existing: list[UsageGroup],
+    provider: str,
+    new_groups: list[UsageGroup],
+) -> list[UsageGroup]:
+    """Replace groups for a single provider while keeping deterministic provider order."""
+    by_provider: dict[str, list[UsageGroup]] = {}
+    for group in existing:
+        by_provider.setdefault(group.provider, []).append(group)
+    by_provider[provider] = list(new_groups)
+
+    ordered: list[UsageGroup] = []
+    seen: set[str] = set()
+    for key in _PROVIDER_ORDER:
+        if key in by_provider:
+            ordered.extend(by_provider[key])
+            seen.add(key)
+    for key, groups in by_provider.items():
+        if key not in seen:
+            ordered.extend(groups)
+    return ordered
 
 
 def usage_color(percent: float) -> str:
@@ -365,6 +391,7 @@ def build_report_renderable(
     chart_now: datetime | None = None,
     console_width: int | None = None,
     console_height: int | None = None,
+    loading: bool = False,
 ) -> Panel:
     compact, show_details, chart_height = _compute_vertical_layout(
         report,
@@ -376,9 +403,12 @@ def build_report_renderable(
     sections: list[Table | Text | Rule] = []
 
     if not report.groups:
-        sections.append(
-            Text("설치·인증된 AI CLI(claude, codex, agy)를 찾을 수 없습니다.", style="yellow")
-        )
+        if loading:
+            sections.append(Text("사용량 데이터를 불러오는 중...", style="dim cyan"))
+        else:
+            sections.append(
+                Text("설치·인증된 AI CLI(claude, codex, agy)를 찾을 수 없습니다.", style="yellow")
+            )
 
     for idx, group in enumerate(report.groups):
         if idx > 0 and not compact:
@@ -469,10 +499,15 @@ def print_report(
 def _make_watch_footer(
     seconds_left: int,
     refreshing: bool = False,
+    refresh_progress: tuple[int, int] | None = None,
 ) -> Text:
     text = Text()
     if refreshing:
-        text.append("Refreshing...", style="bold yellow")
+        if refresh_progress is not None and refresh_progress[1] > 1:
+            done, total = refresh_progress
+            text.append(f"Refreshing ({done}/{total})...", style="bold yellow")
+        else:
+            text.append("Refreshing...", style="bold yellow")
     else:
         text.append("Auto-refresh: 1m", style="dim")
         text.append("  |  ", style="dim")
@@ -512,18 +547,25 @@ def build_watch_frame(
     chart_metric: str,
     console: Console,
     scroll_offset: int,
+    refresh_progress: tuple[int, int] | None = None,
 ) -> tuple[Panel | _ScrollableViewport, int, int]:
     """Build a watch-mode frame, enabling vertical scrolling if content exceeds terminal height.
 
     Returns (renderable, clamped_scroll_offset, max_scroll).
     """
+    footer = _make_watch_footer(
+        seconds_left,
+        refreshing=refreshing,
+        refresh_progress=refresh_progress,
+    )
     full_panel_with_footer = build_report_renderable(
         report,
-        _make_watch_footer(seconds_left, refreshing=refreshing),
+        footer,
         chart_window=chart_window,
         chart_metric=chart_metric,
         console_width=console.width,
         console_height=None,
+        loading=refreshing,
     )
     render_opts = console.options.update(width=console.width)
     full_lines = console.render_lines(full_panel_with_footer, render_opts, pad=True)
@@ -539,16 +581,13 @@ def build_watch_frame(
         chart_metric=chart_metric,
         console_width=console.width,
         console_height=None,
+        loading=refreshing,
     )
     body_lines = console.render_lines(body_panel, render_opts, pad=True)
     viewport_height = max(1, console.height - 1)
     max_scroll = max(0, len(body_lines) - viewport_height)
     clamped = max(0, min(scroll_offset, max_scroll))
     visible = body_lines[clamped : clamped + viewport_height]
-    footer = _make_watch_footer(
-        seconds_left,
-        refreshing=refreshing,
-    )
     return _ScrollableViewport(visible, footer), clamped, max_scroll
 
 
@@ -576,12 +615,24 @@ def _parse_escape_sequence(seq: str) -> str | None:
     return None
 
 
-def _read_watch_key(timeout: float = 0.5, fd: int | None = None) -> str | None:
+def _read_watch_key(
+    timeout: float = 0.5,
+    fd: int | None = None,
+    wake_fd: int | None = None,
+) -> str | None:
     """Read a single key or scroll event using unbuffered os.read so select() sees escape bytes."""
     target_fd = sys.stdin.fileno() if fd is None else fd
-    ready, _, _ = select.select([target_fd], [], [], timeout)
+    watch_fds = [target_fd] if wake_fd is None else [target_fd, wake_fd]
+    ready, _, _ = select.select(watch_fds, [], [], timeout)
     if not ready:
         return None
+    if wake_fd is not None and wake_fd in ready:
+        try:
+            os.read(wake_fd, 64)
+        except OSError:
+            pass
+        if target_fd not in ready:
+            return None
     raw = os.read(target_fd, 1)
     if not raw:
         return None
@@ -628,6 +679,16 @@ def run_watch_mode(
     console: Console | None = None,
     *,
     refresh_local_fn: Callable[[], dict[str, ProviderLocalStats]] | None = None,
+    initial_report_fn: Callable[[], tuple[UsageReport, bool]] | None = None,
+    stream_fetch_fn: Callable[
+        [
+            bool,
+            Callable[[list[str]], None],
+            Callable[[str, list[UsageGroup], datetime], None],
+        ],
+        UsageReport,
+    ]
+    | None = None,
     chart_window: str = "1h",
     chart_metric: str = "cost",
     local_refresh_interval: float = LOCAL_GRAPH_REFRESH_SECONDS,
@@ -640,6 +701,50 @@ def run_watch_mode(
     active_window = chart_window
     active_metric = chart_metric
     scroll_offset = 0
+
+    wake_r, wake_w = os.pipe()
+    wake_closed = False
+    event_queue: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
+    refresh_in_progress = False
+    refresh_progress: tuple[int, int] | None = None
+
+    def _signal_wake() -> None:
+        if wake_closed:
+            return
+        try:
+            os.write(wake_w, b"\x01")
+        except OSError:
+            pass
+
+    def _start_refresh(force: bool) -> None:
+        nonlocal refresh_in_progress, refresh_progress
+        if refresh_in_progress:
+            return
+        refresh_in_progress = True
+        refresh_progress = None
+
+        def _worker() -> None:
+            try:
+                if stream_fetch_fn is not None:
+                    def _on_start(to_fetch: list[str]) -> None:
+                        event_queue.put(("start", len(to_fetch)))
+                        _signal_wake()
+
+                    def _on_done(provider: str, groups: list[UsageGroup], done_dt: datetime) -> None:
+                        event_queue.put(("provider", (provider, groups, done_dt)))
+                        _signal_wake()
+
+                    final_report = stream_fetch_fn(force, _on_start, _on_done)
+                else:
+                    final_report = fetch_fn(force)
+                event_queue.put(("done", final_report))
+            except Exception as exc:
+                event_queue.put(("error", exc))
+            finally:
+                _signal_wake()
+
+        thread = threading.Thread(target=_worker, name="ai-usage-refresh", daemon=True)
+        thread.start()
 
     if is_tty:
         try:
@@ -658,7 +763,13 @@ def run_watch_mode(
             is_tty = False
 
     try:
-        report = fetch_fn(False)
+        if initial_report_fn is not None:
+            report, needs_initial_refresh = initial_report_fn()
+            if needs_initial_refresh:
+                _start_refresh(force=False)
+        else:
+            report = fetch_fn(False)
+
         now_mono = time.monotonic()
         next_refresh = now_mono + interval
         next_local_refresh = now_mono + local_refresh_interval
@@ -666,7 +777,8 @@ def run_watch_mode(
         frame, scroll_offset, max_scroll = build_watch_frame(
             report,
             seconds_left=interval,
-            refreshing=False,
+            refreshing=refresh_in_progress,
+            refresh_progress=refresh_progress,
             chart_window=active_window,
             chart_metric=active_metric,
             console=target,
@@ -681,14 +793,61 @@ def run_watch_mode(
         ) as live:
             live.refresh()
             while True:
+                # Drain any completed provider/refresh events from background worker
+                while True:
+                    try:
+                        kind, payload = event_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if kind == "start":
+                        refresh_progress = (0, int(payload))
+                    elif kind == "provider":
+                        provider, groups, done_dt = payload
+                        report.groups = _merge_provider_groups(report.groups, provider, groups)
+                        report.fetched_at = done_dt
+                        report.cached = False
+                        if refresh_progress is not None:
+                            refresh_progress = (
+                                min(refresh_progress[1], refresh_progress[0] + 1),
+                                refresh_progress[1],
+                            )
+                    elif kind == "done":
+                        report = payload
+                        refresh_in_progress = False
+                        refresh_progress = None
+                        now_mono = time.monotonic()
+                        next_refresh = now_mono + interval
+                        next_local_refresh = now_mono + local_refresh_interval
+                    elif kind == "error":
+                        refresh_in_progress = False
+                        refresh_progress = None
+                        next_refresh = time.monotonic() + interval
+
                 now_mono = time.monotonic()
                 remaining = max(0, int(round(next_refresh - now_mono)))
 
+                frame, scroll_offset, max_scroll = build_watch_frame(
+                    report,
+                    seconds_left=remaining,
+                    refreshing=refresh_in_progress,
+                    refresh_progress=refresh_progress,
+                    chart_window=active_window,
+                    chart_metric=active_metric,
+                    console=target,
+                    scroll_offset=scroll_offset,
+                )
+                live.update(frame, refresh=True)
+
                 key = None
                 if is_tty:
-                    key = _read_watch_key(0.5)
+                    key = _read_watch_key(0.5, wake_fd=wake_r)
                 else:
-                    time.sleep(0.5)
+                    ready, _, _ = select.select([wake_r], [], [], 0.5)
+                    if ready:
+                        try:
+                            os.read(wake_r, 64)
+                        except OSError:
+                            pass
 
                 if key in ("q", "Q", "\x03"):
                     break
@@ -721,43 +880,24 @@ def run_watch_mode(
 
                 manual_refresh = key in ("r", "R")
                 now_mono = time.monotonic()
-                timer_refresh = now_mono >= next_refresh
+                timer_refresh = (not refresh_in_progress) and (now_mono >= next_refresh)
                 if manual_refresh or timer_refresh:
-                    frame, scroll_offset, max_scroll = build_watch_frame(
-                        report,
-                        seconds_left=0,
-                        refreshing=True,
-                        chart_window=active_window,
-                        chart_metric=active_metric,
-                        console=target,
-                        scroll_offset=scroll_offset,
-                    )
-                    live.update(frame, refresh=True)
-                    report = fetch_fn(manual_refresh)
-                    now_mono = time.monotonic()
-                    next_refresh = now_mono + interval
-                    next_local_refresh = now_mono + local_refresh_interval
-                    remaining = interval
+                    _start_refresh(force=manual_refresh)
                 elif refresh_local_fn is not None and now_mono >= next_local_refresh:
                     try:
                         report.local_stats = refresh_local_fn()
                     except Exception:
                         pass
                     next_local_refresh = now_mono + local_refresh_interval
-
-                frame, scroll_offset, max_scroll = build_watch_frame(
-                    report,
-                    seconds_left=remaining,
-                    refreshing=False,
-                    chart_window=active_window,
-                    chart_metric=active_metric,
-                    console=target,
-                    scroll_offset=scroll_offset,
-                )
-                live.update(frame, refresh=True)
     except KeyboardInterrupt:
         pass
     finally:
+        wake_closed = True
+        for pipe_fd in (wake_r, wake_w):
+            try:
+                os.close(pipe_fd)
+            except OSError:
+                pass
         if mouse_enabled:
             try:
                 sys.stdout.write("\x1b[?1006l\x1b[?1000l")
