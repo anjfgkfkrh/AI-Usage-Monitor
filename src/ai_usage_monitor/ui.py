@@ -6,6 +6,7 @@ import select
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -444,13 +445,6 @@ def build_report_renderable(
         sections.append(table)
         sections.extend(_render_group_extras(group))
 
-    sections.extend(
-        _render_local_stats_section(
-            report.local_stats,
-            compact=compact,
-            show_details=show_details,
-        )
-    )
     chart_sections = render_usage_chart_section(
         report.local_stats,
         window=chart_window,
@@ -462,6 +456,14 @@ def build_report_renderable(
     if compact and chart_sections and isinstance(chart_sections[0], Text) and chart_sections[0].plain == "":
         chart_sections = chart_sections[1:]
     sections.extend(chart_sections)
+
+    sections.extend(
+        _render_local_stats_section(
+            report.local_stats,
+            compact=compact,
+            show_details=show_details,
+        )
+    )
 
     if footer is not None:
         if not compact:
@@ -591,8 +593,181 @@ def build_watch_frame(
     return _ScrollableViewport(visible, footer), clamped, max_scroll
 
 
+_LAYOUT_KEY_MAP: dict[str, str] = {
+    # Korean 2-beolsik (Compatibility Jamo, Choseong, Jungseong, Jongseong)
+    "ㅂ": "q",
+    "ㅃ": "q",
+    "\u1107": "q",
+    "\u1108": "q",
+    "\u11b8": "q",
+    "ㄱ": "r",
+    "ㄲ": "r",
+    "\u1100": "r",
+    "\u1101": "r",
+    "\u11a8": "r",
+    "\u11a9": "r",
+    "ㅅ": "t",
+    "ㅆ": "t",
+    "\u1109": "t",
+    "\u110a": "t",
+    "\u11ba": "t",
+    "\u11bb": "t",
+    "ㅡ": "m",
+    "\u1173": "m",
+    "ㅓ": "j",
+    "\u1165": "j",
+    "ㅏ": "k",
+    "\u1161": "k",
+    "ㅎ": "g",
+    "\u1112": "g",
+    "\u11c2": "g",
+    # Russian (JCUKEN)
+    "й": "q",
+    "Й": "q",
+    "к": "r",
+    "К": "r",
+    "е": "t",
+    "Е": "t",
+    "ь": "m",
+    "Ь": "m",
+    "о": "j",
+    "О": "j",
+    "л": "k",
+    "Л": "k",
+    "п": "g",
+    "П": "G",
+    # Greek (QWERTY)
+    "ρ": "r",
+    "Ρ": "r",
+    "τ": "t",
+    "Τ": "t",
+    "μ": "m",
+    "Μ": "m",
+    "ξ": "j",
+    "Ξ": "j",
+    "κ": "k",
+    "Κ": "k",
+    "γ": "g",
+    "Γ": "G",
+    # Arabic (101)
+    "ض": "q",
+    "ق": "r",
+    "ف": "t",
+    "ة": "m",
+    "ت": "j",
+    "ن": "k",
+    "ل": "g",
+    # Hebrew
+    "ר": "r",
+    "א": "t",
+    "צ": "m",
+    "ח": "j",
+    "ל": "k",
+    "ע": "g",
+}
+
+
+def _normalize_watch_key(ch: str) -> str:
+    """Normalize layout/IME characters (Korean, Russian, fullwidth, etc.) to ASCII shortcuts."""
+    if not ch:
+        return ch
+    if len(ch) == 1 and ord(ch) < 128:
+        return ch
+    # Convert fullwidth ASCII (e.g. ｑ, １..７) to standard ASCII
+    nfkc = unicodedata.normalize("NFKC", ch)
+    if len(nfkc) == 1 and ord(nfkc) < 128:
+        return nfkc
+    mapped = _LAYOUT_KEY_MAP.get(ch)
+    if mapped is not None:
+        return mapped
+    # Composed Hangul syllable (e.g. 가, 버, 급): map the most recently typed jamo
+    if len(ch) == 1 and 0xAC00 <= ord(ch) <= 0xD7A3:
+        decomposed = unicodedata.normalize("NFD", ch)
+        if decomposed:
+            last_mapped = _LAYOUT_KEY_MAP.get(decomposed[-1])
+            if last_mapped is not None:
+                return last_mapped
+    return ch
+
+
+def _parse_kitty_key_sequence(seq: str) -> str | None:
+    """Parse Kitty keyboard protocol CSI u sequences (with alternate/base layout key)."""
+    if not (seq.startswith("[") and seq.endswith("u")):
+        return None
+    body = seq[1:-1]
+    if not body:
+        return None
+    parts = body.split(";")
+    key_fields = parts[0].split(":")
+    try:
+        code = int(key_fields[0]) if key_fields[0] else None
+    except ValueError:
+        return None
+    shifted_code: int | None = None
+    base_code: int | None = None
+    if len(key_fields) >= 2 and key_fields[1]:
+        try:
+            shifted_code = int(key_fields[1])
+        except ValueError:
+            shifted_code = None
+    if len(key_fields) >= 3 and key_fields[2]:
+        try:
+            base_code = int(key_fields[2])
+        except ValueError:
+            base_code = None
+
+    mod_bits = 0
+    if len(parts) >= 2 and parts[1]:
+        mod_fields = parts[1].split(":")
+        # Ignore key release events (event_type == 3)
+        if len(mod_fields) >= 2 and mod_fields[1] == "3":
+            return None
+        if mod_fields[0]:
+            try:
+                mod_bits = max(0, int(mod_fields[0]) - 1)
+            except ValueError:
+                mod_bits = 0
+
+    has_shift = bool(mod_bits & 1)
+    has_ctrl = bool(mod_bits & 4)
+    has_alt_or_super = bool(mod_bits & (2 | 8 | 16 | 32))
+
+    # Prefer base_layout_key (physical QWERTY key) when available
+    effective_code = (
+        base_code
+        if (base_code is not None and 32 <= base_code <= 126)
+        else code
+    )
+    if effective_code is None:
+        return None
+    try:
+        ch = chr(effective_code)
+    except ValueError:
+        return None
+
+    if has_ctrl:
+        if ch.lower() == "c" or code == 99:
+            return "\x03"
+        return None
+    if has_alt_or_super:
+        return None
+
+    if has_shift:
+        if base_code is not None and 32 <= base_code <= 126:
+            ch = ch.upper()
+        elif shifted_code is not None:
+            try:
+                ch = chr(shifted_code)
+            except ValueError:
+                ch = ch.upper()
+        else:
+            ch = ch.upper()
+
+    return _normalize_watch_key(ch)
+
+
 def _parse_escape_sequence(seq: str) -> str | None:
-    """Translate ANSI escape sequences (arrows, page keys, mouse wheel) into scroll actions."""
+    """Translate ANSI escape sequences (arrows, page keys, mouse wheel, Kitty CSI u)."""
     if seq in ("[A", "OA"):
         return "SCROLL_UP"
     if seq in ("[B", "OB"):
@@ -612,7 +787,22 @@ def _parse_escape_sequence(seq: str) -> str | None:
             return "WHEEL_UP"
         if code_str == "65":
             return "WHEEL_DOWN"
+    # Kitty keyboard protocol: \x1b[code[:shifted[:base]][;mod]u
+    if seq.startswith("[") and seq.endswith("u"):
+        return _parse_kitty_key_sequence(seq)
     return None
+
+
+def _utf8_expected_len(first_byte: int) -> int:
+    if first_byte < 0x80:
+        return 1
+    if 0xC0 <= first_byte < 0xE0:
+        return 2
+    if 0xE0 <= first_byte < 0xF0:
+        return 3
+    if 0xF0 <= first_byte < 0xF8:
+        return 4
+    return 0
 
 
 def _read_watch_key(
@@ -620,7 +810,7 @@ def _read_watch_key(
     fd: int | None = None,
     wake_fd: int | None = None,
 ) -> str | None:
-    """Read a single key or scroll event using unbuffered os.read so select() sees escape bytes."""
+    """Read a single key or scroll event using unbuffered os.read so select() sees escape/UTF-8 bytes."""
     target_fd = sys.stdin.fileno() if fd is None else fd
     watch_fds = [target_fd] if wake_fd is None else [target_fd, wake_fd]
     ready, _, _ = select.select(watch_fds, [], [], timeout)
@@ -636,8 +826,8 @@ def _read_watch_key(
     raw = os.read(target_fd, 1)
     if not raw:
         return None
-    ch = raw.decode("utf-8", errors="ignore")
-    if ch == "\x1b":
+    first_byte = raw[0]
+    if first_byte == 0x1B:
         seq_bytes = bytearray()
         while True:
             more, _, _ = select.select([target_fd], [], [], 0.02)
@@ -670,7 +860,26 @@ def _read_watch_key(
             if len(seq_bytes) > 32:
                 break
         return _parse_escape_sequence(seq_bytes.decode("ascii", errors="ignore"))
-    return ch
+
+    expected_len = _utf8_expected_len(first_byte)
+    if expected_len == 0:
+        return None
+    if expected_len > 1:
+        buf = bytearray(raw)
+        for _ in range(expected_len - 1):
+            more, _, _ = select.select([target_fd], [], [], 0.02)
+            if not more:
+                break
+            cont = os.read(target_fd, 1)
+            if not cont:
+                break
+            buf.extend(cont)
+        ch = buf.decode("utf-8", errors="ignore")
+    else:
+        ch = raw.decode("ascii", errors="ignore")
+    if not ch:
+        return None
+    return _normalize_watch_key(ch)
 
 
 def run_watch_mode(
@@ -755,8 +964,8 @@ def run_watch_mode(
             fd = sys.stdin.fileno()
             old_settings = termios.tcgetattr(fd)
             tty.setcbreak(fd)
-            # Enable SGR mouse wheel reporting so mouse scroll works across terminals
-            sys.stdout.write("\x1b[?1000h\x1b[?1006h")
+            # Enable SGR mouse wheel reporting + Kitty keyboard protocol (disambiguate + alternate keys)
+            sys.stdout.write("\x1b[?1000h\x1b[?1006h\x1b[>5u")
             sys.stdout.flush()
             mouse_enabled = True
         except Exception:
@@ -900,7 +1109,7 @@ def run_watch_mode(
                 pass
         if mouse_enabled:
             try:
-                sys.stdout.write("\x1b[?1006l\x1b[?1000l")
+                sys.stdout.write("\x1b[<u\x1b[?1006l\x1b[?1000l")
                 sys.stdout.flush()
             except Exception:
                 pass

@@ -799,6 +799,407 @@ class ProviderParsingTests(unittest.TestCase):
             self.assertTrue(needs_refresh_force)
             self.assertEqual(len(stale_report.groups), 2)
 
+    def test_all_eight_provider_activation_combinations_functional_and_ui(self) -> None:
+        import io
+        from itertools import product
+        from unittest.mock import patch
+
+        from rich.console import Console
+
+        from ai_usage_monitor.chart import CHART_METRICS, TIME_WINDOWS
+        from ai_usage_monitor.fetcher import (
+            detect_available_providers,
+            fetch_usage_report,
+            load_cached_usage_report,
+        )
+        from ai_usage_monitor.models import UsageBucket, UsageGroup
+        from ai_usage_monitor.ui import build_report_renderable, build_watch_frame
+
+        all_providers = ("claude", "codex", "antigravity")
+        group_markers = {
+            "claude": "Claude (Pro)",
+            "codex": "Codex (ChatGPT Plus)",
+            "antigravity": "Antigravity — Gemini",
+        }
+        local_labels = {
+            "claude": "Claude Code",
+            "codex": "Codex CLI",
+            "antigravity": "Antigravity",
+        }
+        now_dt = datetime(2026, 12, 7, 6, 0, 0, tzinfo=timezone.utc)
+
+        combinations = [
+            [p for p, enabled in zip(all_providers, bits) if enabled]
+            for bits in product((False, True), repeat=3)
+        ]
+        self.assertEqual(len(combinations), 8)
+
+        for active in combinations:
+            with self.subTest(active_providers=active):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    home = Path(tmpdir)
+                    cache_path = home / "usage_cache.json"
+                    local_cache_path = home / "local_stats_cache.json"
+
+                    # Populate credentials/binaries & local logs only for active providers
+                    if "claude" in active:
+                        (home / ".claude").mkdir(parents=True)
+                        (home / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
+                        c_proj = home / ".claude" / "projects" / "demo"
+                        c_proj.mkdir(parents=True)
+                        (c_proj / "s1.jsonl").write_text(
+                            json.dumps(
+                                {
+                                    "type": "assistant",
+                                    "timestamp": "2026-12-07T05:30:00Z",
+                                    "message": {
+                                        "id": "m1",
+                                        "model": "claude-sonnet-5-5",
+                                        "usage": {
+                                            "input_tokens": 200,
+                                            "cache_read_input_tokens": 800,
+                                            "output_tokens": 100,
+                                        },
+                                    },
+                                }
+                            )
+                            + "\n",
+                            encoding="utf-8",
+                        )
+
+                    if "codex" in active:
+                        (home / ".codex").mkdir(parents=True)
+                        (home / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+                        x_dir = home / ".codex" / "sessions" / "2026" / "12" / "07"
+                        x_dir.mkdir(parents=True)
+                        (x_dir / "rollout.jsonl").write_text(
+                            "\n".join(
+                                [
+                                    json.dumps(
+                                        {
+                                            "timestamp": "2026-12-07T05:35:00Z",
+                                            "payload": {"model": "gpt-6.2-sol"},
+                                        }
+                                    ),
+                                    json.dumps(
+                                        {
+                                            "timestamp": "2026-12-07T05:36:00Z",
+                                            "payload": {
+                                                "type": "token_count",
+                                                "info": {
+                                                    "total_token_usage": {
+                                                        "input_tokens": 1000,
+                                                        "cached_input_tokens": 500,
+                                                        "output_tokens": 200,
+                                                    }
+                                                },
+                                            },
+                                        }
+                                    ),
+                                ]
+                            )
+                            + "\n",
+                            encoding="utf-8",
+                        )
+
+                    if "antigravity" in active:
+                        (home / ".local" / "bin").mkdir(parents=True)
+                        (home / ".local" / "bin" / "agy").write_text("#!/bin/sh\n", encoding="utf-8")
+                        a_dir = (
+                            home
+                            / ".gemini"
+                            / "antigravity-cli"
+                            / "brain"
+                            / "conv1"
+                            / ".system_generated"
+                            / "logs"
+                        )
+                        a_dir.mkdir(parents=True)
+                        (a_dir / "transcript.jsonl").write_text(
+                            json.dumps(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "created_at": "2026-12-07T05:40:00Z",
+                                    "model": "gemini-4-neon-medium",
+                                    "input_tokens": 400,
+                                    "cache_read_tokens": 1200,
+                                    "output_tokens": 250,
+                                }
+                            )
+                            + "\n",
+                            encoding="utf-8",
+                        )
+
+                    called: list[str] = []
+
+                    def make_fetcher(provider_key: str):
+                        def _fn() -> list[UsageGroup]:
+                            called.append(provider_key)
+                            extras = {}
+                            if provider_key == "claude":
+                                extras = {"extra_usage": {"enabled": True, "used_usd": 1.25, "limit_usd": 20.0}}
+                            elif provider_key == "codex":
+                                extras = {"credits": {"has_credits": True, "unlimited": False, "balance": "5.00"}}
+                            else:
+                                extras = {"credits": {"remaining_credits": 250}}
+                            return [
+                                UsageGroup(
+                                    provider=provider_key,
+                                    group_id=provider_key,
+                                    name=group_markers[provider_key],
+                                    buckets=[
+                                        UsageBucket(
+                                            window="5h",
+                                            label="5h Limit",
+                                            used_percent=25.0,
+                                            reset_at=datetime(2026, 12, 7, 9, 0, 0, tzinfo=timezone.utc),
+                                        ),
+                                        UsageBucket(
+                                            window="weekly",
+                                            label="Weekly",
+                                            used_percent=40.0,
+                                            reset_at=datetime(2026, 12, 12, 0, 0, 0, tzinfo=timezone.utc),
+                                        ),
+                                    ],
+                                    extras=extras,
+                                )
+                            ]
+
+                        return _fn
+
+                    mock_fetchers = {p: make_fetcher(p) for p in all_providers}
+                    stream_started: list[list[str]] = []
+                    stream_done: list[str] = []
+
+                    with (
+                        patch("ai_usage_monitor.fetcher.shutil.which", return_value=None),
+                        patch.dict("ai_usage_monitor.fetcher._FETCHERS", mock_fetchers),
+                    ):
+                        # 1. Auto-detection
+                        detected = detect_available_providers(home_dir=home)
+                        self.assertEqual(detected, active)
+
+                        # 2. Fetch + streaming callbacks + local stats
+                        report = fetch_usage_report(
+                            providers=None,
+                            cache_ttl=0.0,
+                            cache_path=cache_path,
+                            include_local_stats=True,
+                            local_stats_cache_path=local_cache_path,
+                            home_dir=home,
+                            on_provider_start=lambda keys: stream_started.append(keys),
+                            on_provider_done=lambda key, _g, _dt: stream_done.append(key),
+                        )
+
+                        self.assertEqual(set(called), set(active))
+                        self.assertEqual(set(stream_done), set(active))
+                        self.assertEqual([g.provider for g in report.groups], active)
+                        self.assertEqual(list(report.local_stats.keys()), active)
+                        if active:
+                            self.assertEqual(stream_started, [active])
+                        else:
+                            self.assertEqual(stream_started, [])
+
+                        # 3. Cached loader
+                        cached_report, needs_refresh = load_cached_usage_report(
+                            providers=None,
+                            cache_ttl=60.0,
+                            cache_path=cache_path,
+                            include_local_stats=True,
+                            local_stats_cache_path=local_cache_path,
+                            home_dir=home,
+                        )
+                        self.assertFalse(needs_refresh)
+                        self.assertEqual([g.provider for g in cached_report.groups], active)
+
+                    # 4. JSON serialization
+                    serialized = json.dumps(report.to_dict(), ensure_ascii=False)
+                    parsed_json = json.loads(serialized)
+                    self.assertEqual(len(parsed_json["groups"]), len(active))
+
+                    # 5. UI rendering across widths (80 and 110) and watch viewport (short & tall)
+                    for width in (80, 110):
+                        console = Console(width=width, height=40, force_terminal=False, record=True, file=io.StringIO())
+                        panel = build_report_renderable(
+                            report,
+                            chart_window="1h",
+                            chart_metric="cost",
+                            chart_now=now_dt,
+                            console_width=width,
+                        )
+                        console.print(panel)
+                        rendered = console.export_text()
+
+                        if not active:
+                            self.assertIn("설치·인증된 AI CLI", rendered)
+                            self.assertNotIn("Realtime Usage Graph", rendered)
+                            self.assertNotIn("Local CLI Usage", rendered)
+                            # Loading state should show loading message instead of missing-CLI warning
+                            c_load = Console(width=width, height=40, force_terminal=False, record=True, file=io.StringIO())
+                            c_load.print(
+                                build_report_renderable(report, console_width=width, loading=True)
+                            )
+                            self.assertIn("사용량 데이터를 불러오는 중...", c_load.export_text())
+                        else:
+                            self.assertNotIn("설치·인증된 AI CLI", rendered)
+                            # Graph must appear ABOVE Local CLI Usage
+                            self.assertIn("Realtime Usage Graph", rendered)
+                            self.assertIn("Local CLI Usage", rendered)
+                            self.assertLess(
+                                rendered.index("Realtime Usage Graph"),
+                                rendered.index("Local CLI Usage"),
+                            )
+                            self.assertIn("추가 크레딧:", rendered)
+
+                            # Active providers visible; inactive providers completely hidden
+                            for p in all_providers:
+                                if p in active:
+                                    self.assertIn(group_markers[p], rendered)
+                                    self.assertIn(local_labels[p], rendered)
+                                else:
+                                    self.assertNotIn(group_markers[p], rendered)
+                                    self.assertNotIn(local_labels[p], rendered)
+
+                            # Total row only when 2+ providers are active
+                            if len(active) > 1:
+                                self.assertIn("  Total", rendered)
+                            else:
+                                self.assertNotIn("  Total", rendered)
+
+                            # No unexpected wrapping on chart axis/plot lines
+                            for line in rendered.splitlines():
+                                self.assertLessEqual(
+                                    len(line),
+                                    width,
+                                    f"Line overflow at width={width} for {active}: {line!r}",
+                                )
+                            # X-axis line should be single-line (exactly 1 '└' and no wrapped '─' orphan line)
+                            self.assertEqual(rendered.count("└"), 1)
+
+                    # 6. Watch frame scrolling (short terminal 80x16 + normal 110x45)
+                    for w, h in ((80, 16), (110, 45)):
+                        wc = Console(width=w, height=h, force_terminal=False, record=True, file=io.StringIO())
+                        frame0, off0, max_s = build_watch_frame(
+                            report,
+                            seconds_left=42,
+                            refreshing=False,
+                            chart_window="1h",
+                            chart_metric="cost",
+                            console=wc,
+                            scroll_offset=0,
+                        )
+                        self.assertEqual(off0, 0)
+                        wc.print(frame0)
+                        watch_text = wc.export_text()
+                        self.assertIn("Next: 42s", watch_text)
+
+                        # Scroll to bottom & refreshing progress state
+                        frame_end, off_end, _ = build_watch_frame(
+                            report,
+                            seconds_left=0,
+                            refreshing=True,
+                            refresh_progress=(1, max(1, len(active))),
+                            chart_window="10m",
+                            chart_metric="tokens",
+                            console=wc,
+                            scroll_offset=999,
+                        )
+                        self.assertEqual(off_end, max_s)
+                        wc2 = Console(width=w, height=h, force_terminal=False, record=True, file=io.StringIO())
+                        wc2.print(frame_end)
+                        self.assertIn("Refreshing", wc2.export_text())
+
+                    # 7. All 7 time windows x 2 metrics render cleanly for active combinations
+                    if active:
+                        for win in TIME_WINDOWS:
+                            for met in CHART_METRICS:
+                                c_win = Console(width=90, height=40, force_terminal=False, record=True, file=io.StringIO())
+                                c_win.print(
+                                    build_report_renderable(
+                                        report,
+                                        chart_window=win,
+                                        chart_metric=met,
+                                        chart_now=now_dt,
+                                        console_width=90,
+                                    )
+                                )
+                                txt = c_win.export_text()
+                                self.assertIn("Realtime Usage Graph", txt)
+
+    def test_watch_key_normalization_korean_ime_and_kitty_protocol(self) -> None:
+        import os
+
+        from ai_usage_monitor.ui import (
+            _normalize_watch_key,
+            _parse_escape_sequence,
+            _read_watch_key,
+        )
+
+        # 1. Korean 2-beolsik Jamo & composed syllables via real UTF-8 pipe reads
+        utf8_cases = [
+            ("ㅂ", "q"),
+            ("ㅃ", "q"),
+            ("ㄱ", "r"),
+            ("ㄲ", "r"),
+            ("ㅅ", "t"),
+            ("ㅆ", "t"),
+            ("ㅡ", "m"),
+            ("ㅓ", "j"),
+            ("ㅏ", "k"),
+            ("ㅎ", "g"),
+            # Composed Hangul syllables (maps most recently typed jamo)
+            ("급", "q"),
+            ("가", "k"),
+            ("허", "j"),
+            ("스", "m"),
+            # Fullwidth ASCII
+            ("ｑ", "q"),
+            ("１", "1"),
+            ("７", "7"),
+            # Other non-Latin keyboard layouts
+            ("й", "q"),
+            ("к", "r"),
+            ("е", "t"),
+            ("ь", "m"),
+            ("о", "j"),
+            ("л", "k"),
+            ("п", "g"),
+            ("П", "G"),
+            ("τ", "t"),
+            ("ض", "q"),
+            ("ר", "r"),
+        ]
+        in_r, in_w = os.pipe()
+        try:
+            for raw_ch, expected in utf8_cases:
+                os.write(in_w, raw_ch.encode("utf-8"))
+                got = _read_watch_key(timeout=0.5, fd=in_r)
+                self.assertEqual(got, expected, msg=f"UTF-8 key {raw_ch!r} expected {expected!r}, got {got!r}")
+
+            # 2. Kitty keyboard protocol CSI u sequences (with base layout key & modifiers)
+            kitty_cases = [
+                (b"\x1b[113u", "q"),
+                (b"\x1b[12610::113u", "q"),         # Korean ㅂ with base layout key q
+                (b"\x1b[1087:1055:103;2u", "G"),    # Shift+G in Russian -> base g + Shift
+                (b"\x1b[103:71;2u", "G"),           # Shift+G in English
+                (b"\x1b[99;5u", "\x03"),            # Ctrl+C in English
+                (b"\x1b[1089::99;5u", "\x03"),      # Ctrl+C in non-English layout
+                (b"\x1b[113;1:3u", None),           # Key release event ignored
+                (b"\x1b[A", "SCROLL_UP"),           # Arrow up unchanged
+                (b"\x1b[<64;10;10M", "WHEEL_UP"),   # SGR mouse wheel unchanged
+            ]
+            for seq_bytes, expected in kitty_cases:
+                os.write(in_w, seq_bytes)
+                got = _read_watch_key(timeout=0.5, fd=in_r)
+                self.assertEqual(got, expected, msg=f"Escape seq {seq_bytes!r} expected {expected!r}, got {got!r}")
+        finally:
+            os.close(in_r)
+            os.close(in_w)
+
+        # Direct helper sanity checks
+        self.assertEqual(_normalize_watch_key("ㅂ"), "q")
+        self.assertEqual(_parse_escape_sequence("[12610::113u"), "q")
+
 
 if __name__ == "__main__":
     unittest.main()
