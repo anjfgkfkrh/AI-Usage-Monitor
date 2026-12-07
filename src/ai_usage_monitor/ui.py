@@ -177,14 +177,19 @@ def _render_group_extras(group: UsageGroup) -> list[Text]:
 
 def _render_local_stats_section(
     local_stats: dict[str, ProviderLocalStats],
+    *,
+    compact: bool = False,
+    show_details: bool = True,
 ) -> list[Table | Text | Rule]:
     if not local_stats:
         return []
 
-    sections: list[Table | Text | Rule] = [
-        Text(""),
-        Rule(title="[bold white]Local CLI Usage (Tokens & Est. Cost)[/bold white]", style="bright_black"),
-    ]
+    sections: list[Table | Text | Rule] = []
+    if not compact:
+        sections.append(Text(""))
+    sections.append(
+        Rule(title="[bold white]Local CLI Usage (Tokens & Est. Cost)[/bold white]", style="bright_black")
+    )
 
     table = Table.grid(padding=(0, 2))
     table.add_column(width=13, no_wrap=True)
@@ -243,31 +248,110 @@ def _render_local_stats_section(
 
     sections.append(table)
 
-    # Compact 7d activity + top models per provider
-    detail_lines: list[Text] = []
-    for stats in local_stats.values():
-        if stats.last_7d.turns == 0 and stats.all_time.turns == 0:
-            continue
-        line = Text(f"  {stats.label}: ", style="dim")
-        line.append(
-            f"7d {stats.last_7d.sessions}세션/{stats.last_7d.turns}턴",
-            style="white",
-        )
-        if stats.last_7d.web_searches > 0:
-            line.append(f" · 웹검색 {stats.last_7d.web_searches}회", style="dim")
-        if stats.top_models_7d:
-            top_str = ", ".join(
-                f"{m.model} ({format_tokens(m.total_tokens)})"
-                for m in stats.top_models_7d[:2]
+    if show_details:
+        # Compact 7d activity + top models per provider
+        detail_lines: list[Text] = []
+        for stats in local_stats.values():
+            if stats.last_7d.turns == 0 and stats.all_time.turns == 0:
+                continue
+            line = Text(f"  {stats.label}: ", style="dim")
+            line.append(
+                f"7d {stats.last_7d.sessions}세션/{stats.last_7d.turns}턴",
+                style="white",
             )
-            line.append(f" · 주요 모델: {top_str}", style="dim")
-        detail_lines.append(line)
+            if stats.last_7d.web_searches > 0:
+                line.append(f" · 웹검색 {stats.last_7d.web_searches}회", style="dim")
+            if stats.top_models_7d:
+                top_str = ", ".join(
+                    f"{m.model} ({format_tokens(m.total_tokens)})"
+                    for m in stats.top_models_7d[:2]
+                )
+                line.append(f" · 주요 모델: {top_str}", style="dim")
+            detail_lines.append(line)
 
-    if detail_lines:
-        sections.append(Text(""))
-        sections.extend(detail_lines)
+        if detail_lines:
+            if not compact:
+                sections.append(Text(""))
+            sections.extend(detail_lines)
 
     return sections
+
+
+def _compute_vertical_layout(
+    report: UsageReport,
+    has_footer: bool,
+    console_height: int | None,
+) -> tuple[bool, bool, int]:
+    """Return (compact, show_local_details, chart_height) to fit within console_height."""
+    if console_height is None or console_height <= 0:
+        return False, True, 8
+
+    # Estimate rows occupied by subscription groups
+    group_rows = 0
+    if not report.groups:
+        group_rows = 1
+    else:
+        for group in report.groups:
+            group_rows += 1  # title
+            if group.error:
+                group_rows += 1
+            else:
+                group_rows += len(group.buckets)
+                group_rows += len(_render_group_extras(group))
+    group_gaps = max(0, len(report.groups) - 1)
+
+    has_local = bool(report.local_stats)
+    local_table_rows = (
+        1 + 1 + len(report.local_stats) + (1 if len(report.local_stats) > 1 else 0)
+        if has_local
+        else 0
+    )
+    # Detail lines often wrap to ~2 rows on 80-col terminals
+    active_details = sum(
+        1 for s in report.local_stats.values() if s.last_7d.turns > 0 or s.all_time.turns > 0
+    )
+    local_detail_rows = active_details * 2 if active_details else 0
+
+    chart_chrome_rows = 5 if has_local else 0  # Rule + step bar + legend + X-axis + X-labels
+    footer_rows = 1 if has_footer else 0
+
+    # Tier 0: Full spacious layout with 8-row chart
+    spacious_fixed = (
+        2  # panel border
+        + 2  # panel vertical padding (1, 2)
+        + group_rows
+        + group_gaps
+        + (1 + local_table_rows if has_local else 0)
+        + ((1 + local_detail_rows) if local_detail_rows else 0)
+        + (1 + chart_chrome_rows if has_local else 0)
+        + (1 + footer_rows if has_footer else 0)
+    )
+    if spacious_fixed + 8 <= console_height:
+        return False, True, 8
+
+    # Tier 1: Compact spacing (no panel vertical padding or extra blank gaps), keep details
+    compact_with_details = (
+        2
+        + group_rows
+        + local_table_rows
+        + local_detail_rows
+        + chart_chrome_rows
+        + footer_rows
+    )
+    if compact_with_details + 6 <= console_height:
+        chart_h = min(8, max(6, console_height - compact_with_details))
+        return True, True, chart_h
+
+    # Tier 2: Compact + omit per-provider detail lines so chart & footer stay visible
+    compact_no_details = (
+        2
+        + group_rows
+        + local_table_rows
+        + chart_chrome_rows
+        + footer_rows
+    )
+    chart_h = min(8, max(3, console_height - compact_no_details))
+    return True, False, chart_h
 
 
 def build_report_renderable(
@@ -278,7 +362,13 @@ def build_report_renderable(
     chart_metric: str = "cost",
     chart_now: datetime | None = None,
     console_width: int | None = None,
+    console_height: int | None = None,
 ) -> Panel:
+    compact, show_details, chart_height = _compute_vertical_layout(
+        report,
+        has_footer=footer is not None,
+        console_height=console_height,
+    )
     local_updated = report.fetched_at.astimezone().strftime("%H:%M:%S")
     subtitle_text = f"Updated: {local_updated} (cached)" if report.cached else f"Updated: {local_updated}"
     sections: list[Table | Text | Rule] = []
@@ -289,7 +379,7 @@ def build_report_renderable(
         )
 
     for idx, group in enumerate(report.groups):
-        if idx > 0:
+        if idx > 0 and not compact:
             sections.append(Text(""))
 
         title = Text(group.name, style="bold cyan")
@@ -322,19 +412,28 @@ def build_report_renderable(
         sections.append(table)
         sections.extend(_render_group_extras(group))
 
-    sections.extend(_render_local_stats_section(report.local_stats))
     sections.extend(
-        render_usage_chart_section(
+        _render_local_stats_section(
             report.local_stats,
-            window=chart_window,
-            metric=chart_metric,
-            now=chart_now or datetime.now(timezone.utc),
-            console_width=console_width,
+            compact=compact,
+            show_details=show_details,
         )
     )
+    chart_sections = render_usage_chart_section(
+        report.local_stats,
+        window=chart_window,
+        metric=chart_metric,
+        now=chart_now or datetime.now(timezone.utc),
+        console_width=console_width,
+        height=chart_height,
+    )
+    if compact and chart_sections and isinstance(chart_sections[0], Text) and chart_sections[0].plain == "":
+        chart_sections = chart_sections[1:]
+    sections.extend(chart_sections)
 
     if footer is not None:
-        sections.append(Text(""))
+        if not compact:
+            sections.append(Text(""))
         sections.append(footer)
 
     return Panel(
@@ -343,7 +442,7 @@ def build_report_renderable(
         subtitle=f"[dim]{subtitle_text}[/dim]",
         subtitle_align="right",
         border_style="bright_black",
-        padding=(1, 2),
+        padding=(0, 2) if compact else (1, 2),
     )
 
 
@@ -383,6 +482,25 @@ def _make_watch_footer(seconds_left: int, refreshing: bool = False) -> Text:
     text.append("[q]", style="bold white")
     text.append(" Quit", style="dim")
     return text
+
+
+def _read_watch_key(timeout: float = 0.5) -> str | None:
+    """Read a single key from stdin, ignoring ANSI escape sequences (arrows, mouse scroll)."""
+    ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    if not ready:
+        return None
+    ch = sys.stdin.read(1)
+    if ch == "\x1b":
+        # Drain full escape sequence (e.g. \x1b[A, \x1b[B, \x1b[<64;...M) so '[' never triggers shortcuts
+        while True:
+            more, _, _ = select.select([sys.stdin], [], [], 0.005)
+            if not more:
+                break
+            nxt = sys.stdin.read(1)
+            if nxt not in ("[", "O") and 0x40 <= ord(nxt) <= 0x7E:
+                break
+        return None
+    return ch
 
 
 def run_watch_mode(
@@ -427,6 +545,7 @@ def run_watch_mode(
                 chart_window=active_window,
                 chart_metric=active_metric,
                 console_width=target.width,
+                console_height=target.height,
             ),
             console=target,
             screen=True,
@@ -439,9 +558,7 @@ def run_watch_mode(
 
                 key = None
                 if is_tty:
-                    ready, _, _ = select.select([sys.stdin], [], [], 0.5)
-                    if ready:
-                        key = sys.stdin.read(1)
+                    key = _read_watch_key(0.5)
                 else:
                     time.sleep(0.5)
 
@@ -470,6 +587,7 @@ def run_watch_mode(
                             chart_window=active_window,
                             chart_metric=active_metric,
                             console_width=target.width,
+                            console_height=target.height,
                         ),
                         refresh=True,
                     )
@@ -492,6 +610,7 @@ def run_watch_mode(
                         chart_window=active_window,
                         chart_metric=active_metric,
                         console_width=target.width,
+                        console_height=target.height,
                     ),
                     refresh=True,
                 )

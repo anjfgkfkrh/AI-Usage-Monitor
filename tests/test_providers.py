@@ -33,6 +33,8 @@ from ai_usage_monitor.providers.antigravity import (
 from ai_usage_monitor.providers.claude import fetch_claude_usage, parse_claude_payload
 from ai_usage_monitor.providers.codex import parse_codex_payload
 from ai_usage_monitor.ui import (
+    _compute_vertical_layout,
+    _read_watch_key,
     build_report_renderable,
     format_reset_time,
     format_tokens,
@@ -567,6 +569,73 @@ class ProviderParsingTests(unittest.TestCase):
         args = build_parser().parse_args(["--step", "12h", "--metric", "tokens"])
         self.assertEqual(args.chart_window, "12h")
         self.assertEqual(args.chart_metric, "tokens")
+
+    def test_vertical_layout_adapts_and_escape_scroll_ignored(self) -> None:
+        import io
+        from ai_usage_monitor.models import ProviderLocalStats, TokenWindowStats
+
+        now = datetime(2026, 12, 7, 14, 0, 0, tzinfo=timezone.utc)
+        report = UsageReport(
+            fetched_at=now,
+            groups=[
+                UsageGroup(
+                    provider="claude",
+                    group_id="claude",
+                    name="Claude (Pro)",
+                    buckets=[UsageBucket("5h", "5h Limit", 10.0), UsageBucket("weekly", "Weekly", 70.0)],
+                    extras={"extra_usage": {"enabled": False}},
+                ),
+                UsageGroup(
+                    provider="codex",
+                    group_id="codex",
+                    name="GPT (Plus / Codex)",
+                    buckets=[UsageBucket("5h", "5h Limit", 5.0), UsageBucket("weekly", "Weekly", 20.0)],
+                ),
+                UsageGroup(
+                    provider="antigravity",
+                    group_id="antigravity-gemini",
+                    name="Antigravity — Gemini",
+                    buckets=[UsageBucket("5h", "5h Limit", 20.0), UsageBucket("weekly", "Weekly", 10.0)],
+                ),
+                UsageGroup(
+                    provider="antigravity",
+                    group_id="antigravity-3p",
+                    name="Antigravity — 3P",
+                    buckets=[UsageBucket("5h", "5h Limit", 0.0), UsageBucket("weekly", "Weekly", 90.0)],
+                ),
+            ],
+            local_stats={
+                p: ProviderLocalStats(
+                    provider=p,
+                    label=p.capitalize(),
+                    last_7d=TokenWindowStats(sessions=2, turns=10, input_tokens=1000),
+                )
+                for p in ("claude", "codex", "antigravity")
+            },
+        )
+
+        # Tall terminal -> spacious layout, full 8-row chart
+        compact_tall, details_tall, h_tall = _compute_vertical_layout(report, True, console_height=60)
+        self.assertFalse(compact_tall)
+        self.assertTrue(details_tall)
+        self.assertEqual(h_tall, 8)
+
+        # Short terminal -> compact layout, omits detail lines and shrinks chart so footer stays visible
+        compact_short, details_short, h_short = _compute_vertical_layout(report, True, console_height=33)
+        self.assertTrue(compact_short)
+        self.assertFalse(details_short)
+        self.assertLess(h_short, 8)
+        self.assertGreaterEqual(h_short, 3)
+
+        # Escape sequences like mouse wheel scroll (\x1b[A) must be drained and return None (not '[')
+        fake_in = io.StringIO("\x1b[At")
+        with patch("ai_usage_monitor.ui.sys.stdin", fake_in):
+            with patch(
+                "ai_usage_monitor.ui.select.select",
+                side_effect=[([fake_in], [], []), ([fake_in], [], []), ([fake_in], [], []), ([fake_in], [], [])],
+            ):
+                self.assertIsNone(_read_watch_key(0.0))
+                self.assertEqual(_read_watch_key(0.0), "t")
 
 
 if __name__ == "__main__":
