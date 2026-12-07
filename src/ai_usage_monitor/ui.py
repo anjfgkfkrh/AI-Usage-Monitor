@@ -277,6 +277,7 @@ def build_report_renderable(
     chart_window: str = "1h",
     chart_metric: str = "cost",
     chart_now: datetime | None = None,
+    console_width: int | None = None,
 ) -> Panel:
     local_updated = report.fetched_at.astimezone().strftime("%H:%M:%S")
     subtitle_text = f"Updated: {local_updated} (cached)" if report.cached else f"Updated: {local_updated}"
@@ -328,6 +329,7 @@ def build_report_renderable(
             window=chart_window,
             metric=chart_metric,
             now=chart_now or datetime.now(timezone.utc),
+            console_width=console_width,
         )
     )
 
@@ -358,6 +360,7 @@ def print_report(
             report,
             chart_window=chart_window,
             chart_metric=chart_metric,
+            console_width=target.width,
         )
     )
 
@@ -423,6 +426,7 @@ def run_watch_mode(
                 _make_watch_footer(interval),
                 chart_window=active_window,
                 chart_metric=active_metric,
+                console_width=target.width,
             ),
             console=target,
             screen=True,
@@ -465,6 +469,7 @@ def run_watch_mode(
                             _make_watch_footer(0, refreshing=True),
                             chart_window=active_window,
                             chart_metric=active_metric,
+                            console_width=target.width,
                         ),
                         refresh=True,
                     )
@@ -486,6 +491,7 @@ def run_watch_mode(
                         _make_watch_footer(remaining),
                         chart_window=active_window,
                         chart_metric=active_metric,
+                        console_width=target.width,
                     ),
                     refresh=True,
                 )

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from ai_usage_monitor.chart import (
     TIME_WINDOWS,
     build_time_series,
+    compute_plot_geometry,
     next_time_window,
     nice_max_value,
     render_usage_chart_section,
@@ -530,24 +531,32 @@ class ProviderParsingTests(unittest.TestCase):
         self.assertAlmostEqual(nice_max_value(1.25, "cost"), 1.5)
         self.assertAlmostEqual(nice_max_value(180_000, "tokens"), 200_000.0)
 
+        # Wider terminal adds more buckets while keeping fixed width per bucket
+        w_narrow, b_narrow = compute_plot_geometry(console_width=80)
+        w_wide, b_wide = compute_plot_geometry(console_width=140)
+        self.assertGreater(w_wide, w_narrow)
+        self.assertGreater(b_wide, b_narrow)
+
         for win in TIME_WINDOWS:
-            series_cost, _, _ = build_time_series(stats, window=win, metric="cost", now=now)
+            series_cost, _, _ = build_time_series(stats, window=win, metric="cost", now=now, num_buckets=30)
             self.assertEqual(set(series_cost.keys()), {"claude", "codex", "antigravity"})
-            rendered = render_usage_chart_section(stats, window=win, metric="cost", now=now)
+            rendered = render_usage_chart_section(stats, window=win, metric="cost", now=now, console_width=120)
             self.assertGreater(len(rendered), 10)
+            axis_plain = rendered[-2].plain
+            self.assertIn("┬", axis_plain)
 
         # In 1m step (30m span = 30 x 1m buckets), events within last 30m are included
         # now_ts - 1800 is 30m ago (outside 29m + current bucket), while -600 and -10 are inside
-        series_1m, _, _ = build_time_series(stats, window="1m", metric="tokens", now=now)
+        series_1m, _, _ = build_time_series(stats, window="1m", metric="tokens", now=now, num_buckets=30)
         self.assertEqual(len(series_1m["claude"]), 30)
         self.assertEqual(sum(series_1m["claude"]), 300_000.0)
         self.assertEqual(sum(series_1m["codex"]), 200_000.0)
         self.assertEqual(sum(series_1m["antigravity"]), 0.0)
 
         # In 1h step (30h span), all 3 Claude events are counted and stay stable across seconds within the same bucket
-        series_1h_a, _, _ = build_time_series(stats, window="1h", metric="cost", now=now)
+        series_1h_a, _, _ = build_time_series(stats, window="1h", metric="cost", now=now, num_buckets=30)
         series_1h_b, _, _ = build_time_series(
-            stats, window="1h", metric="cost", now=now + timedelta(seconds=45)
+            stats, window="1h", metric="cost", now=now + timedelta(seconds=45), num_buckets=30
         )
         self.assertAlmostEqual(sum(series_1h_a["claude"]), 1.90, places=4)
         self.assertEqual(series_1h_a["claude"], series_1h_b["claude"])

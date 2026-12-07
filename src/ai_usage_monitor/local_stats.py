@@ -13,7 +13,7 @@ from ai_usage_monitor.models import (
 )
 
 CACHE_VERSION = 2
-RECENT_EVENT_HORIZON_SECONDS = 31 * 86_400  # 31 days (covers 1d x 30 buckets + buffer)
+RECENT_EVENT_HORIZON_SECONDS = 120 * 86_400  # 120 days (supports wide terminals in 1d step mode)
 
 PROVIDER_LABELS: dict[str, str] = {
     "claude": "Claude Code",
