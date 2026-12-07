@@ -157,6 +157,14 @@ def _render_group_extras(group: UsageGroup) -> list[Text]:
                 line.append(v, style="white")
             lines.append(line)
 
+    elif group.provider == "antigravity":
+        credits = extras.get("credits")
+        if isinstance(credits, dict) and credits.get("remaining_credits") is not None:
+            rem = credits["remaining_credits"]
+            line = Text("  AI 크레딧: ", style="dim")
+            line.append(f"{rem:,}" if isinstance(rem, int) else f"{rem:,.1f}", style="white")
+            lines.append(line)
+
     return lines
 
 

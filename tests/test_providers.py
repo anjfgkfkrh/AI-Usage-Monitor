@@ -16,7 +16,10 @@ from ai_usage_monitor.fetcher import (
 from ai_usage_monitor.local_stats import collect_local_usage_stats
 from ai_usage_monitor.mcp_server import get_ai_usage, mcp
 from ai_usage_monitor.models import UsageBucket, UsageGroup, UsageReport
-from ai_usage_monitor.providers.antigravity import parse_antigravity_payload
+from ai_usage_monitor.providers.antigravity import (
+    parse_antigravity_credits_payload,
+    parse_antigravity_payload,
+)
 from ai_usage_monitor.providers.claude import fetch_claude_usage, parse_claude_payload
 from ai_usage_monitor.providers.codex import parse_codex_payload
 from ai_usage_monitor.ui import (
@@ -259,6 +262,19 @@ class ProviderParsingTests(unittest.TestCase):
         self.assertEqual(codex_group.extras["credits"]["reset_credits_available"], 2)
         self.assertNotIn("model_usage", codex_group.extras)
 
+        agy_credits = parse_antigravity_credits_payload(
+            {
+                "command": {
+                    "name": "credits",
+                    "data": {
+                        "remaining_credits": 250,
+                        "upgrade_uri": "https://antigravity.google/g1-upgrade",
+                    },
+                }
+            }
+        )
+        self.assertEqual(agy_credits["remaining_credits"], 250)
+
         agy_groups = parse_antigravity_payload(
             {
                 "command": {
@@ -272,9 +288,11 @@ class ProviderParsingTests(unittest.TestCase):
                         ]
                     }
                 }
-            }
+            },
+            credits=agy_credits,
         )
-        self.assertEqual(agy_groups[0].extras, {})
+        self.assertEqual(agy_groups[0].extras["credits"]["remaining_credits"], 250)
+        self.assertNotIn("models", agy_groups[0].extras)
 
     def test_local_usage_stats_aggregation_and_ui_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

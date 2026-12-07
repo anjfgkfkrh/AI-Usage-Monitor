@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,28 @@ def _slugify_group(name: str) -> str:
     return f"antigravity-{slug or 'group'}"
 
 
-def parse_antigravity_payload(payload: dict[str, Any]) -> list[UsageGroup]:
+def parse_antigravity_credits_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    command = payload.get("command")
+    if not isinstance(command, dict):
+        return None
+    data = command.get("data")
+    if not isinstance(data, dict):
+        return None
+    remaining = data.get("remaining_credits")
+    if remaining is None:
+        return None
+    result: dict[str, Any] = {
+        "remaining_credits": int(remaining) if float(remaining).is_integer() else float(remaining),
+    }
+    if data.get("upgrade_uri"):
+        result["upgrade_uri"] = str(data["upgrade_uri"])
+    return result
+
+
+def parse_antigravity_payload(
+    payload: dict[str, Any],
+    credits: dict[str, Any] | None = None,
+) -> list[UsageGroup]:
     command = payload.get("command") or {}
     data = command.get("data") or {}
     raw_groups = data.get("groups") or []
@@ -96,6 +118,8 @@ def parse_antigravity_payload(payload: dict[str, Any]) -> list[UsageGroup]:
                 error="사용량 데이터를 찾을 수 없습니다",
             )
         ]
+    if credits is not None:
+        groups[-1].extras["credits"] = credits
     return groups
 
 
@@ -107,6 +131,23 @@ def _find_agy_binary() -> str | None:
     if local_bin.exists():
         return str(local_bin)
     return None
+
+
+def _fetch_agy_credits(agy_bin: str, timeout: float) -> dict[str, Any] | None:
+    try:
+        proc = subprocess.run(
+            [agy_bin, "-p", "/credits", "--output-format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        payload = json.loads(proc.stdout)
+        return parse_antigravity_credits_payload(payload)
+    except Exception:
+        return None
 
 
 def fetch_antigravity_usage(timeout: float = 15.0) -> list[UsageGroup]:
@@ -122,13 +163,18 @@ def fetch_antigravity_usage(timeout: float = 15.0) -> list[UsageGroup]:
         ]
 
     try:
-        proc = subprocess.run(
-            [agy_bin, "usage", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            usage_fut = executor.submit(
+                subprocess.run,
+                [agy_bin, "usage", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            credits_fut = executor.submit(_fetch_agy_credits, agy_bin, timeout)
+            proc = usage_fut.result()
+            credits = credits_fut.result()
     except subprocess.TimeoutExpired:
         return [
             UsageGroup(
@@ -172,4 +218,4 @@ def fetch_antigravity_usage(timeout: float = 15.0) -> list[UsageGroup]:
             )
         ]
 
-    return parse_antigravity_payload(payload)
+    return parse_antigravity_payload(payload, credits=credits)
