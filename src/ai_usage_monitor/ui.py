@@ -101,7 +101,7 @@ def _render_group_extras(group: UsageGroup) -> list[Text]:
     if group.provider == "claude":
         eu = extras.get("extra_usage")
         if isinstance(eu, dict):
-            line = Text("  추가 과금: ", style="dim")
+            line = Text("  추가 크레딧: ", style="dim")
             if eu.get("enabled"):
                 used = float(eu.get("used_amount") or 0.0)
                 limit = eu.get("limit_amount")
@@ -137,7 +137,7 @@ def _render_group_extras(group: UsageGroup) -> list[Text]:
                 bal = str(credits.get("balance") or "0")
                 c_val = f"${bal}" if not bal.startswith("$") else bal
             rc = int(credits.get("reset_credits_available") or 0)
-            meta_parts.append(("크레딧: ", f"{c_val} (리셋 크레딧 {rc})"))
+            meta_parts.append(("추가 크레딧: ", f"{c_val} (리셋 크레딧 {rc})"))
 
         spend = extras.get("spend_control")
         if isinstance(spend, dict):
@@ -161,7 +161,7 @@ def _render_group_extras(group: UsageGroup) -> list[Text]:
         credits = extras.get("credits")
         if isinstance(credits, dict) and credits.get("remaining_credits") is not None:
             rem = credits["remaining_credits"]
-            line = Text("  AI 크레딧: ", style="dim")
+            line = Text("  추가 크레딧: ", style="dim")
             line.append(f"{rem:,}" if isinstance(rem, int) else f"{rem:,.1f}", style="white")
             lines.append(line)
 
