@@ -48,11 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Filter by provider (claude, codex/gpt, antigravity/gemini). Can be repeated.",
     )
     parser.add_argument(
+        "--step",
         "--range",
         dest="chart_window",
         choices=TIME_WINDOWS,
         default="1h",
-        help="Graph X-axis time range (default: 1h).",
+        help="Graph X-axis time unit per bucket (default: 1h).",
     )
     parser.add_argument(
         "--metric",

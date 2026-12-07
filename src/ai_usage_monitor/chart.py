@@ -12,15 +12,15 @@ from ai_usage_monitor.models import ProviderLocalStats
 TIME_WINDOWS: tuple[str, ...] = ("1m", "5m", "10m", "30m", "1h", "12h", "1d")
 CHART_METRICS: tuple[str, ...] = ("cost", "tokens")
 
-# window_key -> (total_seconds, bucket_count, display_label, bucket_label)
-WINDOW_SPECS: dict[str, tuple[int, int, str, str]] = {
-    "1m": (60, 30, "1분", "2초"),
-    "5m": (300, 30, "5분", "10초"),
-    "10m": (600, 30, "10분", "20초"),
-    "30m": (1800, 30, "30분", "1분"),
-    "1h": (3600, 30, "1시간", "2분"),
-    "12h": (43200, 36, "12시간", "20분"),
-    "1d": (86400, 48, "1일", "30분"),
+# step_key -> (bucket_seconds, bucket_count, step_label, total_span_label, x_time_fmt)
+WINDOW_SPECS: dict[str, tuple[int, int, str, str, str]] = {
+    "1m": (60, 30, "1분", "30분", "%H:%M"),
+    "5m": (300, 30, "5분", "2.5시간", "%H:%M"),
+    "10m": (600, 30, "10분", "5시간", "%H:%M"),
+    "30m": (1800, 30, "30분", "15시간", "%H:%M"),
+    "1h": (3600, 30, "1시간", "30시간", "%m/%d %H:%M"),
+    "12h": (43200, 30, "12시간", "15일", "%m/%d"),
+    "1d": (86400, 30, "1일", "30일", "%m/%d"),
 }
 
 # Provider visual encoding: (rich_color, legend_glyph) — solid continuous lines, distinguished by color
@@ -95,16 +95,16 @@ def build_time_series(
     metric: str = "cost",
     now: datetime | None = None,
 ) -> tuple[dict[str, list[float]], datetime, datetime]:
-    """Bucket each provider's recent events onto fixed clock-aligned time buckets."""
+    """Bucket each provider's events onto fixed local-clock-aligned buckets of `window` step size."""
     if window not in WINDOW_SPECS:
         window = "1h"
-    total_sec, num_buckets, _, _ = WINDOW_SPECS[window]
-    bucket_sec = max(1, total_sec // num_buckets)
+    bucket_sec, num_buckets, _, _, _ = WINDOW_SPECS[window]
     ref_now = (now or datetime.now(timezone.utc)).astimezone()
-    now_sec = int(ref_now.timestamp())
+    tz_offset = int(ref_now.utcoffset().total_seconds()) if ref_now.utcoffset() else 0
+    local_now_sec = int(ref_now.timestamp()) + tz_offset
 
-    # Snap bucket edges to fixed multiples of bucket_sec so historical buckets never jitter
-    current_bucket_start = (now_sec // bucket_sec) * bucket_sec
+    # Align bucket boundaries to local clock multiples of bucket_sec (e.g. local 00:00 for 1d)
+    current_bucket_start = ((local_now_sec // bucket_sec) * bucket_sec) - tz_offset
     first_bucket_start = current_bucket_start - (num_buckets - 1) * bucket_sec
     window_end = current_bucket_start + bucket_sec
 
@@ -163,7 +163,7 @@ def render_usage_chart_section(
     if metric not in CHART_METRICS:
         metric = "cost"
 
-    _, _, _, bucket_label = WINDOW_SPECS[window]
+    _, _, _, span_label, time_fmt = WINDOW_SPECS[window]
     series, start_dt, end_dt = build_time_series(local_stats, window=window, metric=metric, now=now)
 
     raw_max = 0.0
@@ -240,8 +240,8 @@ def render_usage_chart_section(
         ),
     ]
 
-    # Range selector bar + bucket info
-    range_line = Text("  범위: ", style="dim")
+    # Step selector bar + total span info
+    range_line = Text("  단위: ", style="dim")
     for idx, w_key in enumerate(TIME_WINDOWS):
         if idx > 0:
             range_line.append(" ", style="dim")
@@ -250,7 +250,7 @@ def render_usage_chart_section(
             range_line.append(f"[{w_label}]", style="bold cyan")
         else:
             range_line.append(w_label, style="dim")
-    range_line.append(f"  |  간격: {bucket_label}", style="dim")
+    range_line.append(f"  |  전체: {span_label}", style="dim")
     sections.append(range_line)
 
     # Provider legend line (compact so all 3 providers stay on one line)
@@ -295,7 +295,6 @@ def render_usage_chart_section(
     sections.append(axis_line)
 
     # X-axis time labels (start, mid, now)
-    time_fmt = "%H:%M:%S" if window == "1m" else "%H:%M"
     mid_dt = start_dt + (end_dt - start_dt) / 2
     lbl_start = start_dt.strftime(time_fmt)
     lbl_mid = mid_dt.strftime(time_fmt)

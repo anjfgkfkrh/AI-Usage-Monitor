@@ -536,13 +536,15 @@ class ProviderParsingTests(unittest.TestCase):
             rendered = render_usage_chart_section(stats, window=win, metric="cost", now=now)
             self.assertGreater(len(rendered), 10)
 
-        # In 1m window, only events within last 60s are counted
+        # In 1m step (30m span = 30 x 1m buckets), events within last 30m are included
+        # now_ts - 1800 is 30m ago (outside 29m + current bucket), while -600 and -10 are inside
         series_1m, _, _ = build_time_series(stats, window="1m", metric="tokens", now=now)
-        self.assertEqual(sum(series_1m["claude"]), 50_000.0)
-        self.assertEqual(sum(series_1m["codex"]), 80_000.0)
+        self.assertEqual(len(series_1m["claude"]), 30)
+        self.assertEqual(sum(series_1m["claude"]), 300_000.0)
+        self.assertEqual(sum(series_1m["codex"]), 200_000.0)
         self.assertEqual(sum(series_1m["antigravity"]), 0.0)
 
-        # In 1h window, all 3 Claude events are counted and stay stable across seconds within the same bucket
+        # In 1h step (30h span), all 3 Claude events are counted and stay stable across seconds within the same bucket
         series_1h_a, _, _ = build_time_series(stats, window="1h", metric="cost", now=now)
         series_1h_b, _, _ = build_time_series(
             stats, window="1h", metric="cost", now=now + timedelta(seconds=45)
@@ -551,8 +553,8 @@ class ProviderParsingTests(unittest.TestCase):
         self.assertEqual(series_1h_a["claude"], series_1h_b["claude"])
         self.assertEqual(series_1h_a["codex"], series_1h_b["codex"])
 
-        # CLI flags parse cleanly
-        args = build_parser().parse_args(["--range", "12h", "--metric", "tokens"])
+        # CLI flags parse cleanly (--step and --range alias)
+        args = build_parser().parse_args(["--step", "12h", "--metric", "tokens"])
         self.assertEqual(args.chart_window, "12h")
         self.assertEqual(args.chart_metric, "tokens")
 
