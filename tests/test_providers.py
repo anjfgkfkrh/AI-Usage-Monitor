@@ -544,6 +544,7 @@ class ProviderParsingTests(unittest.TestCase):
             self.assertGreater(len(rendered), 10)
             axis_plain = rendered[-2].plain
             self.assertIn("┬", axis_plain)
+            self.assertIn("╂", axis_plain)
 
         # In 1m step (30m span = 30 x 1m buckets), events within last 30m are included
         # now_ts - 1800 is 30m ago (outside 29m + current bucket), while -600 and -10 are inside

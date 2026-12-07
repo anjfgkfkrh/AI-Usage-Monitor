@@ -108,8 +108,9 @@ def compute_plot_geometry(
     else:
         raw_width = DEFAULT_PLOT_WIDTH
 
-    num_intervals = max(8, raw_width // CHARS_PER_BUCKET)
-    plot_width = num_intervals * CHARS_PER_BUCKET
+    # Reserve +1 char so the rightmost bucket sits at col = num_intervals * CHARS_PER_BUCKET
+    num_intervals = max(8, (raw_width - 1) // CHARS_PER_BUCKET)
+    plot_width = num_intervals * CHARS_PER_BUCKET + 1
     num_buckets = num_intervals + 1
     return plot_width, num_buckets
 
@@ -336,26 +337,33 @@ def render_usage_chart_section(
             line.append(ch, style=style)
         sections.append(line)
 
-    # X-axis baseline with tick marks (┬) and aligned time labels
+    # X-axis baseline: minor tick (┬) at every bucket, larger major tick (╂) at labeled ticks
     sample_label = start_dt.strftime(time_fmt)
     min_tick_cols = max(10, len(sample_label) + 4)
     tick_step_buckets = max(1, math.ceil(min_tick_cols / CHARS_PER_BUCKET))
 
     axis_chars = ["─"] * plot_width
+    major_cols: set[int] = set()
     label_buf = [" "] * plot_width
     start_ts = start_dt.timestamp()
     last_bucket_idx = num_buckets - 1
 
-    # Always reserve rightmost tick for "now"
+    # Place a minor tick (┬) at every single bucket column
+    for b_idx in range(num_buckets):
+        col = min(plot_width - 1, b_idx * CHARS_PER_BUCKET)
+        axis_chars[col] = "┬"
+
+    # Always reserve rightmost bucket as a major tick for "now"
     now_label = "now"
-    now_col = plot_width - 1
+    now_col = min(plot_width - 1, last_bucket_idx * CHARS_PER_BUCKET)
     now_start = max(0, plot_width - len(now_label))
-    axis_chars[now_col] = "┬"
+    axis_chars[now_col] = "╂"
+    major_cols.add(now_col)
     for j, ch in enumerate(now_label):
         if now_start + j < plot_width:
             label_buf[now_start + j] = ch
 
-    # Place regular ticks across the X-axis aligned to bucket columns
+    # Place regular major ticks (╂) + time labels across the X-axis
     last_label_end = -2
     for b_idx in range(0, last_bucket_idx, tick_step_buckets):
         col = min(plot_width - 1, b_idx * CHARS_PER_BUCKET)
@@ -370,14 +378,17 @@ def render_usage_chart_section(
         # Skip if it would collide with previous label or the right-hand "now" label
         if lbl_start <= last_label_end + 1 or lbl_end >= now_start - 1:
             continue
-        axis_chars[col] = "┬"
+        axis_chars[col] = "╂"
+        major_cols.add(col)
         for j, ch in enumerate(lbl):
             label_buf[lbl_start + j] = ch
         last_label_end = lbl_end
 
     axis_prefix = " " * (y_label_width + 3)
     axis_line = Text(axis_prefix, style="dim")
-    axis_line.append("└" + "".join(axis_chars), style="bright_black")
+    axis_line.append("└", style="bright_black")
+    for col, ch in enumerate(axis_chars):
+        axis_line.append(ch, style="bold white" if col in major_cols else "bright_black")
     sections.append(axis_line)
 
     x_labels = Text(" " * (y_label_width + 4) + "".join(label_buf), style="dim")
