@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Mapping
 
 from rich.rule import Rule
@@ -23,14 +23,13 @@ WINDOW_SPECS: dict[str, tuple[int, int, str, str]] = {
     "1d": (86400, 48, "1일", "30분"),
 }
 
-# Provider visual encoding: (rich_color, legend_glyph, dash_pattern)
-# dash_pattern is a repeating tuple of 1 (draw pixel) / 0 (skip pixel)
-PROVIDER_CHART_STYLES: dict[str, tuple[str, str, tuple[int, ...]]] = {
-    "claude": ("bright_magenta", "━━", (1,)),
-    "codex": ("bright_green", "╌╌", (1, 1, 1, 0, 0)),
-    "antigravity": ("bright_cyan", "··", (1, 0, 1, 0)),
+# Provider visual encoding: (rich_color, legend_glyph) — solid continuous lines, distinguished by color
+PROVIDER_CHART_STYLES: dict[str, tuple[str, str]] = {
+    "claude": ("bright_magenta", "━━"),
+    "codex": ("bright_green", "━━"),
+    "antigravity": ("bright_cyan", "━━"),
 }
-DEFAULT_SERIES_STYLE: tuple[str, str, tuple[int, ...]] = ("yellow", "──", (1,))
+DEFAULT_SERIES_STYLE: tuple[str, str] = ("yellow", "━━")
 
 # Unicode Braille 2x4 dot bitmasks: [sub_y (0..3)][sub_x (0..1)]
 _BRAILLE_BITS: tuple[tuple[int, int], ...] = (
@@ -96,30 +95,31 @@ def build_time_series(
     metric: str = "cost",
     now: datetime | None = None,
 ) -> tuple[dict[str, list[float]], datetime, datetime]:
-    """Bucket each provider's recent events across the requested time window."""
+    """Bucket each provider's recent events onto fixed clock-aligned time buckets."""
     if window not in WINDOW_SPECS:
         window = "1h"
     total_sec, num_buckets, _, _ = WINDOW_SPECS[window]
+    bucket_sec = max(1, total_sec // num_buckets)
     ref_now = (now or datetime.now(timezone.utc)).astimezone()
-    end_ts = ref_now.timestamp()
-    start_ts = end_ts - total_sec
-    bucket_sec = total_sec / num_buckets
+    now_sec = int(ref_now.timestamp())
+
+    # Snap bucket edges to fixed multiples of bucket_sec so historical buckets never jitter
+    current_bucket_start = (now_sec // bucket_sec) * bucket_sec
+    first_bucket_start = current_bucket_start - (num_buckets - 1) * bucket_sec
+    window_end = current_bucket_start + bucket_sec
 
     series: dict[str, list[float]] = {}
     for provider, stats in local_stats.items():
         buckets = [0.0] * num_buckets
         for ev_ts, ev_tokens, ev_cost in stats.recent_events:
-            if ev_ts < start_ts or ev_ts > end_ts:
+            if ev_ts < first_bucket_start or ev_ts >= window_end:
                 continue
-            idx = int((ev_ts - start_ts) / bucket_sec)
-            if idx >= num_buckets:
-                idx = num_buckets - 1
-            elif idx < 0:
-                continue
-            buckets[idx] += float(ev_cost if metric == "cost" else ev_tokens)
+            idx = (ev_ts - first_bucket_start) // bucket_sec
+            if 0 <= idx < num_buckets:
+                buckets[idx] += float(ev_cost if metric == "cost" else ev_tokens)
         series[provider] = buckets
 
-    start_dt = ref_now - timedelta(seconds=total_sec)
+    start_dt = datetime.fromtimestamp(first_bucket_start, tz=ref_now.tzinfo)
     return series, start_dt, ref_now
 
 
@@ -197,7 +197,7 @@ def render_usage_chart_section(
         values = series[provider]
         if not values:
             continue
-        color, _, pattern = PROVIDER_CHART_STYLES.get(provider, DEFAULT_SERIES_STYLE)
+        color, _ = PROVIDER_CHART_STYLES.get(provider, DEFAULT_SERIES_STYLE)
         has_data = peaks.get(provider, 0.0) > 0.0
         n_pts = len(values)
 
@@ -208,20 +208,13 @@ def render_usage_chart_section(
             py = (ph - 1) - int(round(ratio * (ph - 1)))
             coords.append((px, py))
 
-        step_idx = 0
-        pat_len = len(pattern)
         for i in range(len(coords) - 1):
             x0, y0 = coords[i]
             x1, y1 = coords[i + 1]
             seg_pts = _bresenham_points(x0, y0, x1, y1)
-            # Avoid double-counting the shared vertex
             if i > 0 and seg_pts:
                 seg_pts = seg_pts[1:]
             for px, py in seg_pts:
-                draw_px = pattern[step_idx % pat_len] == 1
-                step_idx += 1
-                if not draw_px:
-                    continue
                 cx = px // 2
                 cy = py // 4
                 if not (0 <= cx < width and 0 <= cy < height):
@@ -265,7 +258,7 @@ def render_usage_chart_section(
     for idx, (provider, stats) in enumerate(local_stats.items()):
         if idx > 0:
             legend_line.append("  ", style="dim")
-        color, glyph, _ = PROVIDER_CHART_STYLES.get(provider, DEFAULT_SERIES_STYLE)
+        color, glyph = PROVIDER_CHART_STYLES.get(provider, DEFAULT_SERIES_STYLE)
         peak_str = format_y_value(peaks.get(provider, 0.0), metric)
         legend_line.append(glyph, style=color)
         legend_line.append(f" {stats.label}", style="white")

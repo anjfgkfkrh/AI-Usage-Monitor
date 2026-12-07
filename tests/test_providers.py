@@ -542,9 +542,14 @@ class ProviderParsingTests(unittest.TestCase):
         self.assertEqual(sum(series_1m["codex"]), 80_000.0)
         self.assertEqual(sum(series_1m["antigravity"]), 0.0)
 
-        # In 1h window, all 3 Claude events are counted
-        series_1h, _, _ = build_time_series(stats, window="1h", metric="cost", now=now)
-        self.assertAlmostEqual(sum(series_1h["claude"]), 1.90, places=4)
+        # In 1h window, all 3 Claude events are counted and stay stable across seconds within the same bucket
+        series_1h_a, _, _ = build_time_series(stats, window="1h", metric="cost", now=now)
+        series_1h_b, _, _ = build_time_series(
+            stats, window="1h", metric="cost", now=now + timedelta(seconds=45)
+        )
+        self.assertAlmostEqual(sum(series_1h_a["claude"]), 1.90, places=4)
+        self.assertEqual(series_1h_a["claude"], series_1h_b["claude"])
+        self.assertEqual(series_1h_a["codex"], series_1h_b["codex"])
 
         # CLI flags parse cleanly
         args = build_parser().parse_args(["--range", "12h", "--metric", "tokens"])
