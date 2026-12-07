@@ -1,0 +1,421 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+import urllib.error
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from ai_usage_monitor.fetcher import fetch_usage_report, normalize_providers
+from ai_usage_monitor.local_stats import collect_local_usage_stats
+from ai_usage_monitor.mcp_server import get_ai_usage, mcp
+from ai_usage_monitor.models import UsageBucket, UsageGroup, UsageReport
+from ai_usage_monitor.providers.antigravity import parse_antigravity_payload
+from ai_usage_monitor.providers.claude import fetch_claude_usage, parse_claude_payload
+from ai_usage_monitor.providers.codex import parse_codex_payload
+from ai_usage_monitor.ui import (
+    build_report_renderable,
+    format_reset_time,
+    format_tokens,
+    render_gauge,
+    usage_color,
+)
+
+
+class ProviderParsingTests(unittest.TestCase):
+    def test_parse_claude_payload(self) -> None:
+        payload = {
+            "five_hour": {
+                "utilization": 42.0,
+                "utilization_precise": 42.3,
+                "resets_at": "2026-12-07T08:20:00+00:00",
+            },
+            "seven_day": {
+                "utilization": 79.0,
+                "utilization_precise": 78.8,
+                "resets_at": "2026-12-08T22:00:00+00:00",
+            },
+        }
+        group = parse_claude_payload(payload, plan="pro")
+        self.assertEqual(group.name, "Claude (Pro)")
+        self.assertEqual(len(group.buckets), 2)
+        self.assertEqual(group.buckets[0].window, "5h")
+        self.assertAlmostEqual(group.buckets[0].used_percent, 42.3)
+        self.assertEqual(group.buckets[1].window, "weekly")
+        self.assertAlmostEqual(group.buckets[1].used_percent, 78.8)
+
+    def test_parse_codex_payload(self) -> None:
+        payload = {
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 15,
+                    "reset_at": 1796633237,
+                },
+                "secondary_window": {
+                    "used_percent": 65,
+                    "reset_at": 1796894744,
+                },
+            },
+        }
+        group = parse_codex_payload(payload)
+        self.assertEqual(group.name, "GPT (Plus / Codex)")
+        self.assertEqual(len(group.buckets), 2)
+        self.assertEqual(group.buckets[0].used_percent, 15.0)
+        self.assertIsNotNone(group.buckets[0].reset_at)
+        self.assertEqual(group.buckets[1].used_percent, 65.0)
+
+    def test_parse_antigravity_payload_sorts_buckets_and_handles_epoch_zero(self) -> None:
+        payload = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.97,
+                                    "reset_time": "2026-12-14T03:32:11Z",
+                                },
+                                {
+                                    "window": "5h",
+                                    "remaining_fraction": 0.955,
+                                    "reset_time": "2026-12-07T08:32:11Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.074,
+                                    "reset_time": "2026-12-11T00:42:15Z",
+                                },
+                                {
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+        groups = parse_antigravity_payload(payload)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0].group_id, "antigravity-gemini")
+        self.assertEqual([b.window for b in groups[0].buckets], ["5h", "weekly"])
+        self.assertAlmostEqual(groups[0].buckets[0].used_percent, 4.5, places=1)
+        self.assertAlmostEqual(groups[0].buckets[1].used_percent, 3.0, places=1)
+
+        self.assertEqual(groups[1].group_id, "antigravity-3p")
+        self.assertIsNone(groups[1].buckets[0].reset_at)
+        self.assertAlmostEqual(groups[1].buckets[1].used_percent, 92.6, places=1)
+
+    def test_normalize_providers_aliases(self) -> None:
+        self.assertEqual(normalize_providers(None), ["claude", "codex", "antigravity"])
+        self.assertEqual(normalize_providers(["gpt", "gemini", "codex"]), ["codex", "antigravity"])
+        with self.assertRaises(ValueError):
+            normalize_providers(["unknown"])
+
+    def test_ui_helpers_and_report_json(self) -> None:
+        self.assertEqual(usage_color(10.0), "green")
+        self.assertEqual(usage_color(60.0), "yellow")
+        self.assertEqual(usage_color(85.0), "red")
+
+        bar = render_gauge(50.0, width=10)
+        self.assertEqual(bar.plain, "[█████░░░░░]")
+
+        now = datetime(2026, 12, 7, 3, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(format_reset_time(None, now).plain, "- (미사용)")
+        future = now + timedelta(hours=2, minutes=15)
+        self.assertIn("2h 15m", format_reset_time(future, now).plain)
+
+        report = UsageReport(
+            fetched_at=now,
+            groups=[
+                UsageGroup(
+                    provider="claude",
+                    group_id="claude",
+                    name="Claude (Pro)",
+                    plan="Pro",
+                    buckets=[UsageBucket("5h", "5h Limit", 25.0, future)],
+                )
+            ],
+        )
+        data = report.to_dict()
+        self.assertEqual(data["groups"][0]["buckets"][0]["used_percent"], 25.0)
+        self.assertEqual(data["groups"][0]["buckets"][0]["remaining_percent"], 75.0)
+        self.assertEqual(data["groups"][0]["buckets"][0]["resets_in_seconds"], 8100)
+
+    def test_report_cache_returns_cached_within_60s(self) -> None:
+        now = datetime(2026, 12, 7, 3, 0, 0, tzinfo=timezone.utc)
+        sample_group = UsageGroup(
+            provider="claude",
+            group_id="claude",
+            name="Claude (Pro)",
+            plan="Pro",
+            buckets=[UsageBucket("5h", "5h Limit", 33.0, now + timedelta(hours=2))],
+        )
+        call_count = 0
+
+        def fake_claude() -> list[UsageGroup]:
+            nonlocal call_count
+            call_count += 1
+            return [sample_group]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "usage_cache.json"
+            with patch.dict("ai_usage_monitor.fetcher._FETCHERS", {"claude": fake_claude}):
+                first = fetch_usage_report(["claude"], cache_ttl=60.0, cache_path=cache_file)
+                second = fetch_usage_report(["claude"], cache_ttl=60.0, cache_path=cache_file)
+                forced = fetch_usage_report(["claude"], cache_ttl=0.0, cache_path=cache_file)
+
+            self.assertFalse(first.cached)
+            self.assertTrue(second.cached)
+            self.assertFalse(forced.cached)
+            self.assertEqual(call_count, 2)
+            self.assertEqual(second.groups[0].buckets[0].used_percent, 33.0)
+
+    def test_mcp_server_tool_registered(self) -> None:
+        self.assertEqual(mcp.name, "ai-usage-monitor")
+        self.assertTrue(callable(get_ai_usage))
+
+    def test_claude_429_falls_back_to_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cred = Path(tmp) / ".credentials.json"
+            cache = Path(tmp) / "claude_usage.json"
+            cred.write_text(
+                json.dumps({"claudeAiOauth": {"accessToken": "tok", "subscriptionType": "pro"}}),
+                encoding="utf-8",
+            )
+            cache.write_text(
+                json.dumps(
+                    {
+                        "fetched_at": 1000.0,
+                        "retry_after_until": 0.0,
+                        "plan": "pro",
+                        "payload": {
+                            "five_hour": {"utilization_precise": 12.0, "resets_at": "2026-12-07T08:20:00+00:00"},
+                            "seven_day": {"utilization_precise": 79.0, "resets_at": "2026-12-08T22:00:00+00:00"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            err = urllib.error.HTTPError(
+                url="https://api.anthropic.com/api/oauth/usage",
+                code=429,
+                msg="Too Many Requests",
+                hdrs={"Retry-After": "90"},
+                fp=None,
+            )
+            with patch("urllib.request.urlopen", side_effect=err):
+                groups = fetch_claude_usage(credentials_path=cred, cache_path=cache)
+            self.assertEqual(len(groups), 1)
+            self.assertIsNone(groups[0].error)
+            self.assertTrue(groups[0].stale)
+            self.assertIn("429", groups[0].note or "")
+            self.assertAlmostEqual(groups[0].buckets[1].used_percent, 79.0)
+
+    def test_provider_extras_parsing(self) -> None:
+        claude_group = parse_claude_payload(
+            {
+                "five_hour": {"utilization_precise": 10.0, "resets_at": "2026-12-07T08:20:00+00:00"},
+                "seven_day": {"utilization_precise": 78.8, "resets_at": "2026-12-08T22:00:00+00:00"},
+                "seven_day_breakdown": {
+                    "rows": [
+                        {"key": "claude_code", "display_name": "Claude Code", "percent": 100, "percent_of_limit": 79},
+                        {"key": "chat", "display_name": "Chats", "percent": 0, "percent_of_limit": 0},
+                    ]
+                },
+                "extra_usage": {"is_enabled": False, "monthly_limit": None, "spend_limit_reached": False},
+                "spend": {"enabled": False, "used": {"amount_minor": 0, "currency": "USD", "exponent": 2}},
+            },
+            plan="pro",
+        )
+        self.assertNotIn("seven_day_breakdown", claude_group.extras)
+        self.assertFalse(claude_group.extras["extra_usage"]["enabled"])
+
+        codex_group = parse_codex_payload(
+            {
+                "plan_type": "plus",
+                "rate_limit": {"primary_window": {"used_percent": 0, "reset_at": 1796634496}},
+                "credits": {"has_credits": False, "unlimited": False, "balance": "0", "overage_limit_reached": False},
+                "rate_limit_reset_credits": {"available_count": 2},
+                "spend_control": {"reached": False, "individual_limit": None},
+                "model_usage": {"gpt-6-astra": {"available": True, "available_at": None}},
+            }
+        )
+        self.assertEqual(codex_group.extras["credits"]["reset_credits_available"], 2)
+        self.assertNotIn("model_usage", codex_group.extras)
+
+        agy_groups = parse_antigravity_payload(
+            {
+                "command": {
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                                "buckets": [{"window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-12-07T08:32:11Z"}],
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+        self.assertEqual(agy_groups[0].extras, {})
+
+    def test_local_usage_stats_aggregation_and_ui_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cache = home / "local_stats_cache.json"
+
+            # 1. Claude session with duplicate msg_id (streaming chunk)
+            claude_dir = home / ".claude" / "projects" / "proj1"
+            claude_dir.mkdir(parents=True)
+            (claude_dir / "sess1.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "timestamp": "2026-12-07T01:00:00Z",
+                                "message": {
+                                    "id": "msg_1",
+                                    "model": "claude-sonnet-5-5",
+                                    "usage": {
+                                        "input_tokens": 100,
+                                        "cache_read_input_tokens": 900,
+                                        "cache_creation_input_tokens": 0,
+                                        "output_tokens": 50,
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "timestamp": "2026-12-07T01:00:01Z",
+                                "message": {
+                                    "id": "msg_1",
+                                    "model": "claude-sonnet-5-5",
+                                    "usage": {
+                                        "input_tokens": 100,
+                                        "cache_read_input_tokens": 900,
+                                        "cache_creation_input_tokens": 0,
+                                        "output_tokens": 200,
+                                        "server_tool_use": {"web_search_requests": 1},
+                                    },
+                                },
+                            }
+                        ),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            # 2. Codex session with duplicate token_count and cumulative delta
+            codex_dir = home / ".codex" / "sessions" / "2026" / "12" / "07"
+            codex_dir.mkdir(parents=True)
+            (codex_dir / "rollout.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": "2026-12-07T02:00:00Z", "payload": {"model": "gpt-6.2-sol"}}),
+                        json.dumps(
+                            {
+                                "timestamp": "2026-12-07T02:00:01Z",
+                                "payload": {
+                                    "type": "token_count",
+                                    "info": {
+                                        "total_token_usage": {
+                                            "input_tokens": 1000,
+                                            "cached_input_tokens": 800,
+                                            "cache_write_input_tokens": 0,
+                                            "output_tokens": 100,
+                                            "reasoning_output_tokens": 20,
+                                        }
+                                    },
+                                },
+                            }
+                        ),
+                        # Duplicate emission should be ignored
+                        json.dumps(
+                            {
+                                "timestamp": "2026-12-07T02:00:02Z",
+                                "payload": {
+                                    "type": "token_count",
+                                    "info": {
+                                        "total_token_usage": {
+                                            "input_tokens": 1000,
+                                            "cached_input_tokens": 800,
+                                            "cache_write_input_tokens": 0,
+                                            "output_tokens": 100,
+                                            "reasoning_output_tokens": 20,
+                                        }
+                                    },
+                                },
+                            }
+                        ),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Antigravity transcript
+            agy_dir = home / ".gemini" / "antigravity-cli" / "brain" / "conv1" / ".system_generated" / "logs"
+            agy_dir.mkdir(parents=True)
+            (agy_dir / "transcript.jsonl").write_text(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-07T03:00:00Z",
+                        "model": "gemini-4-neon-medium",
+                        "input_tokens": 500,
+                        "cache_read_tokens": 1500,
+                        "output_tokens": 300,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            stats = collect_local_usage_stats(
+                ["claude", "codex", "antigravity"],
+                home_dir=home,
+                cache_path=cache,
+                today=date(2026, 12, 7),
+            )
+            self.assertEqual(stats["claude"].today.turns, 1)
+            self.assertEqual(stats["claude"].today.total_tokens, 1200)
+            self.assertEqual(stats["claude"].today.web_searches, 1)
+            self.assertEqual(stats["claude"].today.cache_hit_rate, 90.0)
+
+            self.assertEqual(stats["codex"].today.turns, 1)
+            self.assertEqual(stats["codex"].today.input_tokens, 200)
+            self.assertEqual(stats["codex"].today.cache_read_tokens, 800)
+            self.assertEqual(stats["codex"].today.total_tokens, 1100)
+
+            self.assertEqual(stats["antigravity"].today.turns, 1)
+            self.assertEqual(stats["antigravity"].today.total_tokens, 2300)
+            self.assertEqual(format_tokens(2300), "2.3K")
+
+            # Verify UsageReport.to_dict() and Rich renderable work smoothly
+            report = UsageReport(
+                fetched_at=datetime(2026, 12, 7, 4, 0, 0, tzinfo=timezone.utc),
+                groups=[],
+                local_stats=stats,
+            )
+            payload = report.to_dict()
+            self.assertEqual(payload["local_usage"]["total"]["today"]["total_tokens"], 4600)
+            panel = build_report_renderable(report)
+            self.assertIsNotNone(panel)
+
+
+if __name__ == "__main__":
+    unittest.main()

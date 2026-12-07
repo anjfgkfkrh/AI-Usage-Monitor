@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+import select
+import sys
+import time
+from datetime import datetime
+from typing import Callable
+
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+
+from ai_usage_monitor.models import ProviderLocalStats, TokenWindowStats, UsageGroup, UsageReport
+
+BAR_WIDTH = 20
+WATCH_INTERVAL_SECONDS = 60
+
+
+def usage_color(percent: float) -> str:
+    if percent >= 85.0:
+        return "red"
+    if percent >= 60.0:
+        return "yellow"
+    return "green"
+
+
+def render_gauge(percent: float, width: int = BAR_WIDTH) -> Text:
+    clamped = max(0.0, min(100.0, percent))
+    filled = int(round((clamped / 100.0) * width))
+    empty = width - filled
+    color = usage_color(clamped)
+
+    bar = Text()
+    bar.append("[", style="dim")
+    bar.append("█" * filled, style=f"bold {color}" if clamped >= 85.0 else color)
+    bar.append("░" * empty, style="dim")
+    bar.append("]", style="dim")
+    return bar
+
+
+def format_reset_time(reset_at: datetime | None, now: datetime) -> Text:
+    if reset_at is None:
+        return Text("- (미사용)", style="dim")
+
+    local_now = now.astimezone()
+    local_reset = reset_at.astimezone()
+    remaining_sec = int((local_reset - local_now).total_seconds())
+
+    if remaining_sec <= 0:
+        return Text("곧 초기화", style="cyan")
+
+    days, rem = divmod(remaining_sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+
+    if days > 0:
+        rel = f"{days}d {hours}h"
+    elif hours > 0:
+        rel = f"{hours}h {minutes:02d}m"
+    else:
+        rel = f"{max(1, minutes)}m"
+
+    if local_reset.date() == local_now.date():
+        clock = local_reset.strftime("%H:%M")
+    else:
+        clock = local_reset.strftime("%m/%d %H:%M")
+
+    text = Text()
+    text.append("Resets in ", style="dim")
+    text.append(rel, style="white")
+    text.append(f" ({clock})", style="dim")
+    return text
+
+
+def format_tokens(count: int) -> str:
+    if count >= 1_000_000_000:
+        return f"{count / 1_000_000_000:.2f}B"
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}K"
+    return str(count)
+
+
+def format_usd(amount: float) -> str:
+    if amount >= 100.0:
+        return f"${amount:,.1f}"
+    return f"${amount:,.2f}"
+
+
+def _render_group_extras(group: UsageGroup) -> list[Text]:
+    extras = group.extras
+    if not extras:
+        return []
+
+    lines: list[Text] = []
+
+    if group.provider == "claude":
+        eu = extras.get("extra_usage")
+        if isinstance(eu, dict):
+            line = Text("  추가 과금: ", style="dim")
+            if eu.get("enabled"):
+                used = float(eu.get("used_amount") or 0.0)
+                limit = eu.get("limit_amount")
+                if limit is not None:
+                    line.append(f"활성 ({format_usd(used)} / {format_usd(float(limit))})", style="yellow")
+                else:
+                    line.append(f"활성 ({format_usd(used)} 사용)", style="yellow")
+                if eu.get("spend_limit_reached"):
+                    line.append(" [한도 도달]", style="bold red")
+            else:
+                line.append("비활성", style="dim")
+            lines.append(line)
+
+        add_limits = extras.get("additional_limits")
+        if isinstance(add_limits, dict) and add_limits:
+            parts = [
+                f"{info.get('label', k)} {round(float(info.get('used_percent') or 0))}%"
+                for k, info in add_limits.items()
+                if isinstance(info, dict)
+            ]
+            if parts:
+                line = Text("  추가 한도: ", style="dim")
+                line.append(" · ".join(parts), style="white")
+                lines.append(line)
+
+    elif group.provider == "codex":
+        meta_parts: list[tuple[str, str]] = []
+        credits = extras.get("credits")
+        if isinstance(credits, dict):
+            if credits.get("unlimited"):
+                c_val = "무제한"
+            else:
+                bal = str(credits.get("balance") or "0")
+                c_val = f"${bal}" if not bal.startswith("$") else bal
+            rc = int(credits.get("reset_credits_available") or 0)
+            meta_parts.append(("크레딧: ", f"{c_val} (리셋 크레딧 {rc})"))
+
+        spend = extras.get("spend_control")
+        if isinstance(spend, dict):
+            lim = spend.get("individual_limit")
+            if lim is None:
+                s_val = "미설정"
+            else:
+                s_val = f"{lim} ({'도달' if spend.get('reached') else '정상'})"
+            meta_parts.append(("지출 한도: ", s_val))
+
+        if meta_parts:
+            line = Text("  ")
+            for i, (k, v) in enumerate(meta_parts):
+                if i > 0:
+                    line.append("  |  ", style="dim")
+                line.append(k, style="dim")
+                line.append(v, style="white")
+            lines.append(line)
+
+    return lines
+
+
+def _render_local_stats_section(
+    local_stats: dict[str, ProviderLocalStats],
+) -> list[Table | Text | Rule]:
+    if not local_stats:
+        return []
+
+    sections: list[Table | Text | Rule] = [
+        Text(""),
+        Rule(title="[bold white]Local CLI Usage (Tokens & Est. Cost)[/bold white]", style="bright_black"),
+    ]
+
+    table = Table.grid(padding=(0, 2))
+    table.add_column(width=13, no_wrap=True)
+    table.add_column(width=9, justify="right", no_wrap=True)
+    table.add_column(width=9, justify="right", no_wrap=True)
+    table.add_column(width=9, justify="right", no_wrap=True)
+    table.add_column(width=7, justify="right", no_wrap=True)
+    table.add_column(width=13, justify="right", no_wrap=True)
+
+    table.add_row(
+        Text("  Provider", style="dim"),
+        Text("Today", style="dim"),
+        Text("7 Days", style="dim"),
+        Text("All Time", style="dim"),
+        Text("Cache", style="dim"),
+        Text("7d Cost(est)", style="dim"),
+    )
+
+    total_today = TokenWindowStats()
+    total_7d = TokenWindowStats()
+    total_all = TokenWindowStats()
+
+    for stats in local_stats.values():
+        total_today.add(stats.today)
+        total_7d.add(stats.last_7d)
+        total_all.add(stats.all_time)
+
+        cache_pct = stats.last_7d.cache_hit_rate if stats.last_7d.total_tokens > 0 else stats.all_time.cache_hit_rate
+        table.add_row(
+            Text(f"  {stats.label}", style="cyan"),
+            Text(format_tokens(stats.today.total_tokens), style="white" if stats.today.total_tokens > 0 else "dim"),
+            Text(format_tokens(stats.last_7d.total_tokens), style="white"),
+            Text(format_tokens(stats.all_time.total_tokens), style="dim"),
+            Text(f"{cache_pct:.0f}%", style="green" if cache_pct >= 50.0 else "dim"),
+            Text(format_usd(stats.last_7d.estimated_cost_usd), style="yellow"),
+        )
+
+    if len(local_stats) > 1:
+        total_cache = total_7d.cache_hit_rate if total_7d.total_tokens > 0 else total_all.cache_hit_rate
+        table.add_row(
+            Text("  Total", style="bold white"),
+            Text(format_tokens(total_today.total_tokens), style="bold white"),
+            Text(format_tokens(total_7d.total_tokens), style="bold white"),
+            Text(format_tokens(total_all.total_tokens), style="bold dim"),
+            Text(f"{total_cache:.0f}%", style="bold green" if total_cache >= 50.0 else "dim"),
+            Text(format_usd(total_7d.estimated_cost_usd), style="bold yellow"),
+        )
+
+    sections.append(table)
+
+    # Compact 7d activity + top models per provider
+    detail_lines: list[Text] = []
+    for stats in local_stats.values():
+        if stats.last_7d.turns == 0 and stats.all_time.turns == 0:
+            continue
+        line = Text(f"  {stats.label}: ", style="dim")
+        line.append(
+            f"7d {stats.last_7d.sessions}세션/{stats.last_7d.turns}턴",
+            style="white",
+        )
+        if stats.last_7d.web_searches > 0:
+            line.append(f" · 웹검색 {stats.last_7d.web_searches}회", style="dim")
+        if stats.top_models_7d:
+            top_str = ", ".join(
+                f"{m.model} ({format_tokens(m.total_tokens)})"
+                for m in stats.top_models_7d[:2]
+            )
+            line.append(f" · 주요 모델: {top_str}", style="dim")
+        detail_lines.append(line)
+
+    if detail_lines:
+        sections.append(Text(""))
+        sections.extend(detail_lines)
+
+    return sections
+
+
+def build_report_renderable(
+    report: UsageReport,
+    footer: Text | None = None,
+) -> Panel:
+    local_updated = report.fetched_at.astimezone().strftime("%H:%M:%S")
+    subtitle_text = f"Updated: {local_updated} (cached)" if report.cached else f"Updated: {local_updated}"
+    sections: list[Table | Text | Rule] = []
+
+    for idx, group in enumerate(report.groups):
+        if idx > 0:
+            sections.append(Text(""))
+
+        title = Text(group.name, style="bold cyan")
+        if group.note:
+            note_style = "yellow" if group.stale else "dim"
+            title.append(f"  ({group.note})", style=note_style)
+        sections.append(title)
+
+        if group.error:
+            err_text = Text(f"  ! {group.error}", style="bold red")
+            sections.append(err_text)
+            continue
+
+        table = Table.grid(padding=(0, 2))
+        table.add_column(width=11, no_wrap=True)
+        table.add_column(width=BAR_WIDTH + 2, no_wrap=True)
+        table.add_column(width=5, justify="right", no_wrap=True)
+        table.add_column(no_wrap=True)
+
+        for bucket in group.buckets:
+            pct = max(0.0, min(100.0, bucket.used_percent))
+            color = usage_color(pct)
+            pct_style = f"bold {color}" if pct >= 85.0 else color
+            table.add_row(
+                Text(f"  {bucket.label}", style="white"),
+                render_gauge(pct),
+                Text(f"{round(pct):3d}%", style=pct_style),
+                format_reset_time(bucket.reset_at, report.fetched_at),
+            )
+        sections.append(table)
+        sections.extend(_render_group_extras(group))
+
+    sections.extend(_render_local_stats_section(report.local_stats))
+
+    if footer is not None:
+        sections.append(Text(""))
+        sections.append(footer)
+
+    return Panel(
+        Group(*sections),
+        title="[bold white]AI Usage Monitor[/bold white]",
+        subtitle=f"[dim]{subtitle_text}[/dim]",
+        subtitle_align="right",
+        border_style="bright_black",
+        padding=(1, 2),
+    )
+
+
+def print_report(report: UsageReport, console: Console | None = None) -> None:
+    target = console or Console()
+    target.print(build_report_renderable(report))
+
+
+def _make_watch_footer(seconds_left: int, refreshing: bool = False) -> Text:
+    text = Text()
+    if refreshing:
+        text.append("Refreshing...", style="bold yellow")
+    else:
+        text.append("Auto-refresh: 1m", style="dim")
+        text.append("  |  ", style="dim")
+        text.append(f"Next: {seconds_left}s", style="cyan")
+    text.append("  |  ", style="dim")
+    text.append("[r]", style="bold white")
+    text.append(" Refresh  ", style="dim")
+    text.append("[q]", style="bold white")
+    text.append(" Quit", style="dim")
+    return text
+
+
+def run_watch_mode(
+    fetch_fn: Callable[[bool], UsageReport],
+    interval: int = WATCH_INTERVAL_SECONDS,
+    console: Console | None = None,
+) -> None:
+    target = console or Console()
+    is_tty = sys.stdin.isatty()
+    old_settings = None
+    termios_mod = None
+
+    if is_tty:
+        try:
+            import termios
+            import tty
+
+            termios_mod = termios
+            fd = sys.stdin.fileno()
+            old_settings = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        except Exception:
+            is_tty = False
+
+    try:
+        report = fetch_fn(False)
+        next_refresh = time.monotonic() + interval
+
+        with Live(
+            build_report_renderable(report, _make_watch_footer(interval)),
+            console=target,
+            screen=True,
+            auto_refresh=False,
+        ) as live:
+            live.refresh()
+            while True:
+                now_mono = time.monotonic()
+                remaining = max(0, int(round(next_refresh - now_mono)))
+
+                key = None
+                if is_tty:
+                    ready, _, _ = select.select([sys.stdin], [], [], 0.5)
+                    if ready:
+                        key = sys.stdin.read(1)
+                else:
+                    time.sleep(0.5)
+
+                if key in ("q", "Q", "\x03"):
+                    break
+
+                manual_refresh = key in ("r", "R")
+                timer_refresh = time.monotonic() >= next_refresh
+                if manual_refresh or timer_refresh:
+                    live.update(
+                        build_report_renderable(
+                            report,
+                            _make_watch_footer(0, refreshing=True),
+                        ),
+                        refresh=True,
+                    )
+                    report = fetch_fn(manual_refresh)
+                    next_refresh = time.monotonic() + interval
+                    remaining = interval
+
+                live.update(
+                    build_report_renderable(
+                        report,
+                        _make_watch_footer(remaining),
+                    ),
+                    refresh=True,
+                )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if old_settings is not None and termios_mod is not None:
+            try:
+                termios_mod.tcsetattr(sys.stdin.fileno(), termios_mod.TCSADRAIN, old_settings)
+            except Exception:
+                pass

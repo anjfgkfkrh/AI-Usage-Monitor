@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-usage-monitor"
+version = "0.1.0"
+description = "Terminal dashboard and CLI to monitor Claude, Codex (GPT), and Antigravity (Gemini) AI plan usage"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "rich>=13.7.0",
+    "mcp>=1.2.0",
+]
+
+[project.scripts]
+ai-usage = "ai_usage_monitor.cli:main"
+ai-usage-mcp = "ai_usage_monitor.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

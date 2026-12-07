@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from ai_usage_monitor.local_stats import collect_local_usage_stats
+from ai_usage_monitor.models import UsageGroup, UsageReport
+from ai_usage_monitor.providers import (
+    fetch_antigravity_usage,
+    fetch_claude_usage,
+    fetch_codex_usage,
+)
+
+DEFAULT_CACHE_TTL_SECONDS = 60.0
+
+PROVIDER_ORDER: tuple[str, ...] = ("claude", "codex", "antigravity")
+
+PROVIDER_ALIASES: dict[str, str] = {
+    "claude": "claude",
+    "codex": "codex",
+    "gpt": "codex",
+    "openai": "codex",
+    "antigravity": "antigravity",
+    "agy": "antigravity",
+    "gemini": "antigravity",
+}
+
+_FETCHERS: dict[str, Callable[[], list[UsageGroup]]] = {
+    "claude": fetch_claude_usage,
+    "codex": fetch_codex_usage,
+    "antigravity": fetch_antigravity_usage,
+}
+
+
+def default_report_cache_path() -> Path:
+    return Path.home() / ".cache" / "ai-usage-monitor" / "usage_cache.json"
+
+
+def _load_report_cache(cache_path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_report_cache(cache_path: Path, data: dict[str, Any]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def normalize_providers(providers: Sequence[str] | None) -> list[str]:
+    if not providers:
+        return list(PROVIDER_ORDER)
+
+    selected: list[str] = []
+    for raw in providers:
+        key = PROVIDER_ALIASES.get(raw.strip().lower())
+        if key is None:
+            valid = ", ".join(sorted(PROVIDER_ALIASES.keys()))
+            raise ValueError(f"Unknown provider '{raw}'. Supported: {valid}")
+        if key not in selected:
+            selected.append(key)
+    return selected
+
+
+def fetch_usage_report(
+    providers: Sequence[str] | None = None,
+    cache_ttl: float = DEFAULT_CACHE_TTL_SECONDS,
+    cache_path: Path | None = None,
+    include_local_stats: bool = True,
+    local_stats_cache_path: Path | None = None,
+) -> UsageReport:
+    targets = normalize_providers(providers)
+    c_path = cache_path or default_report_cache_path()
+    now_ts = time.time()
+    now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+
+    cache_data = _load_report_cache(c_path) if cache_ttl > 0 else {}
+    cached_providers = cache_data.get("providers") if isinstance(cache_data.get("providers"), dict) else {}
+
+    results: dict[str, list[UsageGroup]] = {}
+    to_fetch: list[str] = []
+    cached_timestamps: list[float] = []
+
+    for key in targets:
+        entry = cached_providers.get(key) if cache_ttl > 0 else None
+        if isinstance(entry, dict):
+            entry_ts = float(entry.get("fetched_at") or 0.0)
+            raw_groups = entry.get("groups")
+            if isinstance(raw_groups, list) and raw_groups and (now_ts - entry_ts) < cache_ttl:
+                results[key] = [UsageGroup.from_dict(g) for g in raw_groups if isinstance(g, dict)]
+                cached_timestamps.append(entry_ts)
+                continue
+        to_fetch.append(key)
+
+    if to_fetch:
+        if len(to_fetch) == 1:
+            key = to_fetch[0]
+            results[key] = _FETCHERS[key]()
+        else:
+            with ThreadPoolExecutor(max_workers=len(to_fetch)) as executor:
+                futures = {key: executor.submit(_FETCHERS[key]) for key in to_fetch}
+                for key, fut in futures.items():
+                    try:
+                        results[key] = fut.result()
+                    except Exception as exc:
+                        results[key] = [
+                            UsageGroup(
+                                provider=key,
+                                group_id=key,
+                                name=key.capitalize(),
+                                error=f"예상치 못한 오류: {exc}",
+                            )
+                        ]
+
+        # Update cache with newly fetched providers that succeeded (no hard error)
+        updated_cache = _load_report_cache(c_path)
+        stored = updated_cache.get("providers")
+        if not isinstance(stored, dict):
+            stored = {}
+        for key in to_fetch:
+            groups_for_key = results.get(key, [])
+            if groups_for_key and all(g.error is None for g in groups_for_key):
+                stored[key] = {
+                    "fetched_at": now_ts,
+                    "groups": [g.to_dict(now_dt) for g in groups_for_key],
+                }
+        updated_cache["providers"] = stored
+        _save_report_cache(c_path, updated_cache)
+
+    ordered_groups: list[UsageGroup] = []
+    for key in targets:
+        ordered_groups.extend(results.get(key, []))
+
+    all_from_cache = (len(to_fetch) == 0) and bool(cached_timestamps)
+    report_dt = (
+        datetime.fromtimestamp(min(cached_timestamps), tz=timezone.utc)
+        if all_from_cache
+        else now_dt
+    )
+
+    local_stats = (
+        collect_local_usage_stats(targets, cache_path=local_stats_cache_path)
+        if include_local_stats
+        else {}
+    )
+
+    return UsageReport(
+        fetched_at=report_dt,
+        groups=ordered_groups,
+        cached=all_from_cache,
+        local_stats=local_stats,
+    )

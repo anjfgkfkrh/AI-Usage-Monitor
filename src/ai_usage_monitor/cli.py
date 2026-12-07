@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Sequence
+
+from ai_usage_monitor import __version__
+from ai_usage_monitor.fetcher import (
+    DEFAULT_CACHE_TTL_SECONDS,
+    fetch_usage_report,
+    normalize_providers,
+)
+from ai_usage_monitor.ui import WATCH_INTERVAL_SECONDS, print_report, run_watch_mode
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ai-usage",
+        description="Monitor current 5-hour and weekly usage across Claude, Codex (GPT), and Antigravity (Gemini).",
+    )
+    parser.add_argument(
+        "-w",
+        "--watch",
+        action="store_true",
+        help="Run in live auto-refreshing dashboard mode (fixed 1-minute interval).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output structured JSON (reuses cached result if fetched within the last 60s).",
+    )
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Bypass the 60-second cache and force a fresh live fetch.",
+    )
+    parser.add_argument(
+        "-p",
+        "--provider",
+        action="append",
+        dest="providers",
+        metavar="NAME",
+        help="Filter by provider (claude, codex/gpt, antigravity/gemini). Can be repeated.",
+    )
+    parser.add_argument(
+        "-v",
+        "--version",
+        action="version",
+        version=f"ai-usage {__version__}",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.watch and args.json:
+        parser.error("--watch and --json cannot be used together.")
+
+    try:
+        providers = normalize_providers(args.providers)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if args.watch:
+        run_watch_mode(
+            fetch_fn=lambda force: fetch_usage_report(
+                providers,
+                cache_ttl=0.0 if force else DEFAULT_CACHE_TTL_SECONDS,
+            ),
+            interval=WATCH_INTERVAL_SECONDS,
+        )
+        return 0
+
+    ttl = 0.0 if args.force else DEFAULT_CACHE_TTL_SECONDS
+    report = fetch_usage_report(providers, cache_ttl=ttl)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    print_report(report)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
