@@ -638,14 +638,21 @@ class ProviderParsingTests(unittest.TestCase):
         self.assertEqual(_parse_escape_sequence("[<65;10;5M"), "WHEEL_DOWN")
         self.assertIsNone(_parse_escape_sequence("[<0;10;5M"))
 
-        fake_in = io.StringIO("\x1b[At")
-        with patch("ai_usage_monitor.ui.sys.stdin", fake_in):
-            with patch(
-                "ai_usage_monitor.ui.select.select",
-                side_effect=[([fake_in], [], []), ([fake_in], [], []), ([fake_in], [], []), ([fake_in], [], [])],
-            ):
-                self.assertEqual(_read_watch_key(0.0), "SCROLL_UP")
-                self.assertEqual(_read_watch_key(0.0), "t")
+        # Test real unbuffered OS pipe reading for arrows, SGR mouse wheel, and normal keys
+        import os
+
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, b"\x1b[A\x1b[B\x1b[<64;10;5M\x1b[<65;10;5Mt")
+            self.assertEqual(_read_watch_key(0.05, fd=r_fd), "SCROLL_UP")
+            self.assertEqual(_read_watch_key(0.05, fd=r_fd), "SCROLL_DOWN")
+            self.assertEqual(_read_watch_key(0.05, fd=r_fd), "WHEEL_UP")
+            self.assertEqual(_read_watch_key(0.05, fd=r_fd), "WHEEL_DOWN")
+            self.assertEqual(_read_watch_key(0.05, fd=r_fd), "t")
+            self.assertIsNone(_read_watch_key(0.01, fd=r_fd))
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
 
         # Scrollable watch viewport activates when terminal height is smaller than report
         from rich.console import Console

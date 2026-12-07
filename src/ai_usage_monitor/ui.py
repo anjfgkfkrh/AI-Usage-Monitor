@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import select
 import sys
 import time
@@ -583,41 +584,49 @@ def _parse_escape_sequence(seq: str) -> str | None:
     return None
 
 
-def _read_watch_key(timeout: float = 0.5) -> str | None:
-    """Read a single key or scroll event from stdin."""
-    ready, _, _ = select.select([sys.stdin], [], [], timeout)
+def _read_watch_key(timeout: float = 0.5, fd: int | None = None) -> str | None:
+    """Read a single key or scroll event using unbuffered os.read so select() sees escape bytes."""
+    target_fd = sys.stdin.fileno() if fd is None else fd
+    ready, _, _ = select.select([target_fd], [], [], timeout)
     if not ready:
         return None
-    ch = sys.stdin.read(1)
+    raw = os.read(target_fd, 1)
+    if not raw:
+        return None
+    ch = raw.decode("utf-8", errors="ignore")
     if ch == "\x1b":
-        seq_chars: list[str] = []
+        seq_bytes = bytearray()
         while True:
-            more, _, _ = select.select([sys.stdin], [], [], 0.005)
+            more, _, _ = select.select([target_fd], [], [], 0.02)
             if not more:
                 break
-            nxt = sys.stdin.read(1)
-            seq_chars.append(nxt)
-            seq_so_far = "".join(seq_chars)
+            b = os.read(target_fd, 1)
+            if not b:
+                break
+            seq_bytes.extend(b)
             # Legacy X10 mouse event (\x1b[M + 3 bytes: button, x, y)
-            if seq_so_far == "[M":
-                extra: list[str] = []
+            if seq_bytes == b"[M":
+                extra = bytearray()
                 for _ in range(3):
-                    m2, _, _ = select.select([sys.stdin], [], [], 0.005)
+                    m2, _, _ = select.select([target_fd], [], [], 0.02)
                     if not m2:
                         break
-                    extra.append(sys.stdin.read(1))
+                    eb = os.read(target_fd, 1)
+                    if not eb:
+                        break
+                    extra.extend(eb)
                 if extra:
-                    btn = ord(extra[0])
+                    btn = extra[0]
                     if btn == 96:
                         return "WHEEL_UP"
                     if btn == 97:
                         return "WHEEL_DOWN"
                 return None
-            if len(seq_chars) >= 2 and 0x40 <= ord(nxt) <= 0x7E:
+            if len(seq_bytes) >= 2 and 0x40 <= b[0] <= 0x7E:
                 break
-            if len(seq_chars) > 24:
+            if len(seq_bytes) > 32:
                 break
-        return _parse_escape_sequence("".join(seq_chars))
+        return _parse_escape_sequence(seq_bytes.decode("ascii", errors="ignore"))
     return ch
 
 
@@ -709,10 +718,8 @@ def run_watch_mode(
                     scroll_offset = 0
                 elif key in ("SCROLL_BOTTOM", "G"):
                     scroll_offset = max_scroll
-                elif key in ("t", "T", "]"):
+                elif key in ("t", "T"):
                     active_window = next_time_window(active_window, 1)
-                elif key == "[":
-                    active_window = next_time_window(active_window, -1)
                 elif key and key in "1234567":
                     idx = int(key) - 1
                     if 0 <= idx < len(TIME_WINDOWS):
