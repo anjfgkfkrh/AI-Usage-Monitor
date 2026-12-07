@@ -8,7 +8,11 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from ai_usage_monitor.fetcher import fetch_usage_report, normalize_providers
+from ai_usage_monitor.fetcher import (
+    detect_available_providers,
+    fetch_usage_report,
+    normalize_providers,
+)
 from ai_usage_monitor.local_stats import collect_local_usage_stats
 from ai_usage_monitor.mcp_server import get_ai_usage, mcp
 from ai_usage_monitor.models import UsageBucket, UsageGroup, UsageReport
@@ -415,6 +419,44 @@ class ProviderParsingTests(unittest.TestCase):
             self.assertEqual(payload["local_usage"]["total"]["today"]["total_tokens"], 4600)
             panel = build_report_renderable(report)
             self.assertIsNotNone(panel)
+
+    def test_detect_available_providers_hides_missing_clis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with patch("ai_usage_monitor.fetcher.shutil.which", return_value=None):
+                self.assertEqual(detect_available_providers(home_dir=home), [])
+
+                # Create only Claude credentials
+                cred = home / ".claude" / ".credentials.json"
+                cred.parent.mkdir(parents=True)
+                cred.write_text("{}", encoding="utf-8")
+                self.assertEqual(detect_available_providers(home_dir=home), ["claude"])
+
+                # fetch_usage_report(None) should only fetch available providers
+                called: list[str] = []
+
+                def fake_claude() -> list[UsageGroup]:
+                    called.append("claude")
+                    return [UsageGroup(provider="claude", group_id="claude", name="Claude (Pro)")]
+
+                def fake_codex() -> list[UsageGroup]:
+                    called.append("codex")
+                    return [UsageGroup(provider="codex", group_id="codex", name="GPT (Codex)")]
+
+                with patch.dict(
+                    "ai_usage_monitor.fetcher._FETCHERS",
+                    {"claude": fake_claude, "codex": fake_codex},
+                ):
+                    report = fetch_usage_report(
+                        None,
+                        cache_ttl=0.0,
+                        cache_path=home / "cache.json",
+                        local_stats_cache_path=home / "local_cache.json",
+                        home_dir=home,
+                    )
+                self.assertEqual(called, ["claude"])
+                self.assertEqual([g.provider for g in report.groups], ["claude"])
+                self.assertEqual(list(report.local_stats.keys()), ["claude"])
 
 
 if __name__ == "__main__":

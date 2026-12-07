@@ -255,6 +255,11 @@ def build_report_renderable(
     subtitle_text = f"Updated: {local_updated} (cached)" if report.cached else f"Updated: {local_updated}"
     sections: list[Table | Text | Rule] = []
 
+    if not report.groups:
+        sections.append(
+            Text("설치·인증된 AI CLI(claude, codex, agy)를 찾을 수 없습니다.", style="yellow")
+        )
+
     for idx, group in enumerate(report.groups):
         if idx > 0:
             sections.append(Text(""))

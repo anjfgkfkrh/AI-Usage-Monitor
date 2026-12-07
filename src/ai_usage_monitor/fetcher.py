@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -56,6 +57,21 @@ def _save_report_cache(cache_path: Path, data: dict[str, Any]) -> None:
         pass
 
 
+def is_provider_available(provider: str, home_dir: Path | None = None) -> bool:
+    home = home_dir or Path.home()
+    if provider == "claude":
+        return (home / ".claude" / ".credentials.json").exists()
+    if provider == "codex":
+        return (home / ".codex" / "auth.json").exists()
+    if provider == "antigravity":
+        return bool(shutil.which("agy") or (home / ".local" / "bin" / "agy").exists())
+    return False
+
+
+def detect_available_providers(home_dir: Path | None = None) -> list[str]:
+    return [p for p in PROVIDER_ORDER if is_provider_available(p, home_dir=home_dir)]
+
+
 def normalize_providers(providers: Sequence[str] | None) -> list[str]:
     if not providers:
         return list(PROVIDER_ORDER)
@@ -77,8 +93,12 @@ def fetch_usage_report(
     cache_path: Path | None = None,
     include_local_stats: bool = True,
     local_stats_cache_path: Path | None = None,
+    home_dir: Path | None = None,
 ) -> UsageReport:
-    targets = normalize_providers(providers)
+    if providers:
+        targets = normalize_providers(providers)
+    else:
+        targets = detect_available_providers(home_dir=home_dir)
     c_path = cache_path or default_report_cache_path()
     now_ts = time.time()
     now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
@@ -148,8 +168,8 @@ def fetch_usage_report(
     )
 
     local_stats = (
-        collect_local_usage_stats(targets, cache_path=local_stats_cache_path)
-        if include_local_stats
+        collect_local_usage_stats(targets, home_dir=home_dir, cache_path=local_stats_cache_path)
+        if include_local_stats and targets
         else {}
     )
 

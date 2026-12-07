@@ -60,10 +60,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.watch and args.json:
         parser.error("--watch and --json cannot be used together.")
 
-    try:
-        providers = normalize_providers(args.providers)
-    except ValueError as exc:
-        parser.error(str(exc))
+    providers: list[str] | None = None
+    if args.providers:
+        try:
+            providers = normalize_providers(args.providers)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if args.watch:
         run_watch_mode(
