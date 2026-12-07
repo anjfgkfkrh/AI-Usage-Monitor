@@ -4,6 +4,42 @@ Claude Pro (Claude Code CLI), ChatGPT Plus (Codex CLI), Google AI Pro (Antigravi
 
 별도의 API 키나 설정 파일 없이, 각 CLI의 기존 로그인 인증을 자동으로 재사용합니다.
 
+## 설치
+
+Python 3.10 이상이 필요합니다. (Linux / macOS 권장, Windows는 WSL2 권장)
+
+### 방법 1: `uv` 또는 `pipx`로 바로 설치 (추천)
+
+```bash
+# uv 사용 시
+uv tool install git+ssh://git@github.com/anjfgkfkrh/AI-Usage-Monitor.git
+
+# pipx 사용 시
+pipx install git+ssh://git@github.com/anjfgkfkrh/AI-Usage-Monitor.git
+```
+
+업데이트:
+```bash
+uv tool upgrade ai-usage-monitor   # uv
+pipx upgrade ai-usage-monitor      # pipx
+```
+
+### 방법 2: `git clone` + 가상환경(`venv`) 설치
+
+```bash
+git clone git@github.com:anjfgkfkrh/AI-Usage-Monitor.git
+cd AI-Usage-Monitor
+python3 -m venv .venv
+.venv/bin/pip install -e .
+
+# 전역 명령어 등록
+mkdir -p ~/.local/bin
+ln -sf "$PWD/.venv/bin/ai-usage" ~/.local/bin/ai-usage
+ln -sf "$PWD/.venv/bin/ai-usage-mcp" ~/.local/bin/ai-usage-mcp
+```
+
+> `~/.local/bin`이 `PATH`에 없다면 `~/.bashrc` 또는 `~/.zshrc`에 `export PATH="$HOME/.local/bin:$PATH"`를 추가하세요.
+
 ## 사용법
 
 ```bash
@@ -35,4 +71,10 @@ Claude Code, Codex CLI, Antigravity CLI에서 `get_ai_usage` 도구로 사용량
 ```bash
 # stdio MCP 서버 실행 (각 CLI가 자동 실행)
 ai-usage-mcp
+
+# 각 CLI에 MCP 서버 등록
+claude mcp add -s user ai-usage -- ai-usage-mcp
+codex mcp add ai-usage -- ai-usage-mcp
+# Antigravity: ~/.gemini/antigravity/mcp_config.json의 mcpServers에
+# "ai-usage": {"command": "ai-usage-mcp"} 추가
 ```
