@@ -417,6 +417,8 @@ class ProviderParsingTests(unittest.TestCase):
             self.assertEqual(stats["claude"].today.total_tokens, 1200)
             self.assertEqual(stats["claude"].today.web_searches, 1)
             self.assertEqual(stats["claude"].today.cache_hit_rate, 90.0)
+            self.assertGreater(stats["claude"].today.cache_cost_share, 0.0)
+            self.assertLess(stats["claude"].today.cache_cost_share, 100.0)
 
             self.assertEqual(stats["codex"].today.turns, 1)
             self.assertEqual(stats["codex"].today.input_tokens, 200)

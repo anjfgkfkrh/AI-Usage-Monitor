@@ -58,6 +58,20 @@ def _model_rates_per_million(model: str) -> tuple[float, float, float, float]:
     return (2.0, 0.2, 2.5, 10.0)
 
 
+def estimate_cost_breakdown_usd(
+    model: str,
+    input_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    output_tokens: int,
+) -> tuple[float, float]:
+    """Return (total_cost_usd, cache_cost_usd) where cache_cost = cache_read + cache_write."""
+    r_in, r_cr, r_cw, r_out = _model_rates_per_million(model)
+    cache_cost = ((cache_read_tokens * r_cr) + (cache_write_tokens * r_cw)) / 1_000_000.0
+    total_cost = cache_cost + ((input_tokens * r_in) + (output_tokens * r_out)) / 1_000_000.0
+    return total_cost, cache_cost
+
+
 def estimate_cost_usd(
     model: str,
     input_tokens: int,
@@ -65,13 +79,10 @@ def estimate_cost_usd(
     cache_write_tokens: int,
     output_tokens: int,
 ) -> float:
-    r_in, r_cr, r_cw, r_out = _model_rates_per_million(model)
-    return (
-        (input_tokens * r_in)
-        + (cache_read_tokens * r_cr)
-        + (cache_write_tokens * r_cw)
-        + (output_tokens * r_out)
-    ) / 1_000_000.0
+    total_cost, _ = estimate_cost_breakdown_usd(
+        model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens
+    )
+    return total_cost
 
 
 def _empty_bucket() -> dict[str, int]:
@@ -441,7 +452,7 @@ def collect_local_usage_stats(
                     if turns == 0 and inp == 0 and cr == 0 and cw == 0 and out == 0:
                         continue
 
-                    cost = estimate_cost_usd(model_name, inp, cr, cw, out)
+                    cost, cache_cost = estimate_cost_breakdown_usd(model_name, inp, cr, cw, out)
                     in_all = True
                     all_stats.turns += turns
                     all_stats.input_tokens += inp
@@ -451,6 +462,7 @@ def collect_local_usage_stats(
                     all_stats.reasoning_tokens += reas
                     all_stats.web_searches += ws
                     all_stats.estimated_cost_usd += cost
+                    all_stats.estimated_cache_cost_usd += cache_cost
 
                     if is_week:
                         in_week = True
@@ -462,6 +474,7 @@ def collect_local_usage_stats(
                         week_stats.reasoning_tokens += reas
                         week_stats.web_searches += ws
                         week_stats.estimated_cost_usd += cost
+                        week_stats.estimated_cache_cost_usd += cache_cost
 
                         m_acc = models_7d[model_name]
                         m_acc[0] += inp + cr + cw + out
@@ -478,6 +491,7 @@ def collect_local_usage_stats(
                         today_stats.reasoning_tokens += reas
                         today_stats.web_searches += ws
                         today_stats.estimated_cost_usd += cost
+                        today_stats.estimated_cache_cost_usd += cache_cost
 
             if in_all:
                 all_stats.sessions += 1

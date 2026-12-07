@@ -116,6 +116,7 @@ class TokenWindowStats:
     reasoning_tokens: int = 0
     web_searches: int = 0
     estimated_cost_usd: float = 0.0
+    estimated_cache_cost_usd: float = 0.0
 
     @property
     def total_tokens(self) -> int:
@@ -133,6 +134,12 @@ class TokenWindowStats:
             return 0.0
         return round((self.cache_read_tokens / denom) * 100.0, 1)
 
+    @property
+    def cache_cost_share(self) -> float:
+        if self.estimated_cost_usd <= 0:
+            return 0.0
+        return round((self.estimated_cache_cost_usd / self.estimated_cost_usd) * 100.0, 1)
+
     def add(self, other: TokenWindowStats) -> None:
         self.sessions += other.sessions
         self.turns += other.turns
@@ -143,6 +150,7 @@ class TokenWindowStats:
         self.reasoning_tokens += other.reasoning_tokens
         self.web_searches += other.web_searches
         self.estimated_cost_usd += other.estimated_cost_usd
+        self.estimated_cache_cost_usd += other.estimated_cache_cost_usd
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,8 +163,10 @@ class TokenWindowStats:
             "reasoning_tokens": self.reasoning_tokens,
             "total_tokens": self.total_tokens,
             "cache_hit_rate_percent": self.cache_hit_rate,
+            "cache_cost_share_percent": self.cache_cost_share,
             "web_searches": self.web_searches,
             "estimated_cost_usd": round(self.estimated_cost_usd, 4),
+            "estimated_cache_cost_usd": round(self.estimated_cache_cost_usd, 4),
         }
 
 

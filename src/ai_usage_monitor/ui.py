@@ -184,7 +184,7 @@ def _render_local_stats_section(
     table.add_column(width=9, justify="right", no_wrap=True)
     table.add_column(width=9, justify="right", no_wrap=True)
     table.add_column(width=9, justify="right", no_wrap=True)
-    table.add_column(width=7, justify="right", no_wrap=True)
+    table.add_column(width=10, justify="right", no_wrap=True)
     table.add_column(width=13, justify="right", no_wrap=True)
 
     table.add_row(
@@ -192,7 +192,7 @@ def _render_local_stats_section(
         Text("Today", style="dim"),
         Text("7 Days", style="dim"),
         Text("All Time", style="dim"),
-        Text("Cache", style="dim"),
+        Text("Cache Cost", style="dim"),
         Text("7d Cost(est)", style="dim"),
     )
 
@@ -205,24 +205,32 @@ def _render_local_stats_section(
         total_7d.add(stats.last_7d)
         total_all.add(stats.all_time)
 
-        cache_pct = stats.last_7d.cache_hit_rate if stats.last_7d.total_tokens > 0 else stats.all_time.cache_hit_rate
+        cache_cost_pct = (
+            stats.last_7d.cache_cost_share
+            if stats.last_7d.estimated_cost_usd > 0
+            else stats.all_time.cache_cost_share
+        )
         table.add_row(
             Text(f"  {stats.label}", style="cyan"),
             Text(format_tokens(stats.today.total_tokens), style="white" if stats.today.total_tokens > 0 else "dim"),
             Text(format_tokens(stats.last_7d.total_tokens), style="white"),
             Text(format_tokens(stats.all_time.total_tokens), style="dim"),
-            Text(f"{cache_pct:.0f}%", style="green" if cache_pct >= 50.0 else "dim"),
+            Text(f"{cache_cost_pct:.0f}%", style="white" if cache_cost_pct > 0 else "dim"),
             Text(format_usd(stats.last_7d.estimated_cost_usd), style="yellow"),
         )
 
     if len(local_stats) > 1:
-        total_cache = total_7d.cache_hit_rate if total_7d.total_tokens > 0 else total_all.cache_hit_rate
+        total_cache_cost = (
+            total_7d.cache_cost_share
+            if total_7d.estimated_cost_usd > 0
+            else total_all.cache_cost_share
+        )
         table.add_row(
             Text("  Total", style="bold white"),
             Text(format_tokens(total_today.total_tokens), style="bold white"),
             Text(format_tokens(total_7d.total_tokens), style="bold white"),
             Text(format_tokens(total_all.total_tokens), style="bold dim"),
-            Text(f"{total_cache:.0f}%", style="bold green" if total_cache >= 50.0 else "dim"),
+            Text(f"{total_cache_cost:.0f}%", style="bold white" if total_cache_cost > 0 else "dim"),
             Text(format_usd(total_7d.estimated_cost_usd), style="bold yellow"),
         )
 
