@@ -1200,6 +1200,71 @@ class ProviderParsingTests(unittest.TestCase):
         self.assertEqual(_normalize_watch_key("ㅂ"), "q")
         self.assertEqual(_parse_escape_sequence("[12610::113u"), "q")
 
+    def test_claude_macos_keychain_detection_and_fetch(self) -> None:
+        import subprocess
+
+        from ai_usage_monitor.providers.claude import (
+            _decode_keychain_payload,
+            has_claude_credentials,
+        )
+
+        creds_json = json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-oat01-macos-token",
+                    "subscriptionType": "pro",
+                }
+            }
+        )
+        # Verify both plain JSON and hex-encoded Keychain payloads decode cleanly
+        self.assertEqual(
+            _decode_keychain_payload(creds_json)["claudeAiOauth"]["accessToken"],
+            "sk-ant-oat01-macos-token",
+        )
+        self.assertEqual(
+            _decode_keychain_payload(creds_json.encode("utf-8").hex())["claudeAiOauth"]["accessToken"],
+            "sk-ant-oat01-macos-token",
+        )
+
+        api_payload = {
+            "five_hour": {"utilization_precise": 12.5, "resets_at": "2026-12-07T09:00:00Z"},
+            "seven_day": {"utilization_precise": 34.0, "resets_at": "2026-12-12T00:00:00Z"},
+        }
+
+        class _FakeResp:
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(api_payload).encode("utf-8")
+
+        def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "-w" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=creds_json, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            cache_path = fake_home / "claude_cache.json"
+
+            with (
+                patch("ai_usage_monitor.providers.claude.sys.platform", "darwin"),
+                patch("ai_usage_monitor.providers.claude.Path.home", return_value=fake_home),
+                patch("ai_usage_monitor.providers.claude.subprocess.run", side_effect=_fake_run),
+                patch("ai_usage_monitor.providers.claude.urllib.request.urlopen", return_value=_FakeResp()),
+            ):
+                # No ~/.claude/.credentials.json file, yet macOS Keychain makes Claude available
+                self.assertTrue(has_claude_credentials())
+                groups = fetch_claude_usage(cache_path=cache_path)
+                self.assertEqual(len(groups), 1)
+                self.assertIsNone(groups[0].error)
+                self.assertEqual(groups[0].name, "Claude (Pro)")
+                self.assertAlmostEqual(groups[0].buckets[0].used_percent, 12.5)
+                self.assertAlmostEqual(groups[0].buckets[1].used_percent, 34.0)
+
 
 if __name__ == "__main__":
     unittest.main()

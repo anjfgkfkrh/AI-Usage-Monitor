@@ -15,6 +15,7 @@ from ai_usage_monitor.providers import (
     fetch_claude_usage,
     fetch_codex_usage,
 )
+from ai_usage_monitor.providers.claude import has_claude_credentials
 
 DEFAULT_CACHE_TTL_SECONDS = 60.0
 
@@ -60,7 +61,7 @@ def _save_report_cache(cache_path: Path, data: dict[str, Any]) -> None:
 def is_provider_available(provider: str, home_dir: Path | None = None) -> bool:
     home = home_dir or Path.home()
     if provider == "claude":
-        return (home / ".claude" / ".credentials.json").exists()
+        return has_claude_credentials(home_dir=home_dir)
     if provider == "codex":
         return (home / ".codex" / "auth.json").exists()
     if provider == "antigravity":

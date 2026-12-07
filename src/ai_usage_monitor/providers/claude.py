@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -11,7 +15,130 @@ from typing import Any
 from ai_usage_monitor.models import UsageBucket, UsageGroup
 
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 DEFAULT_429_COOLDOWN_SEC = 60
+
+
+def claude_config_dir(home_dir: Path | None = None) -> Path:
+    if home_dir is not None:
+        return home_dir / ".claude"
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".claude"
+
+
+def _keychain_service_names(home_dir: Path | None = None) -> list[str]:
+    names: list[str] = []
+    if home_dir is None:
+        env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if env_dir:
+            cfg = Path(env_dir).expanduser()
+            default_cfg = Path.home() / ".claude"
+            try:
+                resolved = cfg.resolve()
+                default_resolved = default_cfg.resolve()
+            except OSError:
+                resolved, default_resolved = cfg, default_cfg
+            if resolved != default_resolved:
+                suffix = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:8]
+                names.append(f"{CLAUDE_KEYCHAIN_SERVICE}-{suffix}")
+    names.append(CLAUDE_KEYCHAIN_SERVICE)
+    return names
+
+
+def _decode_keychain_payload(raw: str) -> dict[str, Any] | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        pass
+
+    # macOS `security find-generic-password -w` can return hex-encoded bytes
+    # when the stored value contains certain characters or exceeds a threshold.
+    try:
+        decoded = bytes.fromhex(text).decode("utf-8")
+        data = json.loads(decoded)
+        return data if isinstance(data, dict) else None
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _has_macos_keychain_credentials(timeout: float = 3.0) -> bool:
+    if sys.platform != "darwin":
+        return False
+    for service in _keychain_service_names():
+        try:
+            proc = subprocess.run(
+                ["security", "find-generic-password", "-s", service],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
+
+
+def _read_macos_keychain_credentials(timeout: float = 5.0) -> dict[str, Any] | None:
+    if sys.platform != "darwin":
+        return None
+    for service in _keychain_service_names():
+        try:
+            proc = subprocess.run(
+                ["security", "find-generic-password", "-s", service, "-w"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode == 0 and proc.stdout:
+            parsed = _decode_keychain_payload(proc.stdout)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def has_claude_credentials(home_dir: Path | None = None) -> bool:
+    cred_path = claude_config_dir(home_dir) / ".credentials.json"
+    if cred_path.exists():
+        return True
+    if home_dir is None and _has_macos_keychain_credentials():
+        return True
+    return False
+
+
+def _load_claude_credentials(
+    credentials_path: Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    cred_path = credentials_path or (claude_config_dir() / ".credentials.json")
+    if cred_path.exists():
+        try:
+            data = json.loads(cred_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data, None
+            return None, "인증 파일 형식이 올바르지 않습니다"
+        except (OSError, json.JSONDecodeError) as exc:
+            return None, f"인증 파일 읽기 실패: {exc}"
+
+    if credentials_path is None and sys.platform == "darwin":
+        keychain_data = _read_macos_keychain_credentials()
+        if keychain_data is not None:
+            return keychain_data, None
+        return (
+            None,
+            "인증 정보 없음 (macOS Keychain / ~/.claude/.credentials.json) — claude를 실행해 로그인해주세요",
+        )
+
+    return None, "인증 파일 없음 (~/.claude/.credentials.json) — claude를 실행해 로그인해주세요"
 
 
 def default_claude_cache_path() -> Path:
@@ -175,29 +302,17 @@ def fetch_claude_usage(
     min_cache_seconds: float = 0.0,
     timeout: float = 10.0,
 ) -> list[UsageGroup]:
-    cred_path = credentials_path or (Path.home() / ".claude" / ".credentials.json")
     c_path = cache_path or default_claude_cache_path()
     now = time.time()
 
-    if not cred_path.exists():
+    data, cred_error = _load_claude_credentials(credentials_path=credentials_path)
+    if cred_error is not None or data is None:
         return [
             UsageGroup(
                 provider="claude",
                 group_id="claude",
                 name="Claude",
-                error="인증 파일 없음 (~/.claude/.credentials.json) — claude를 실행해 로그인해주세요",
-            )
-        ]
-
-    try:
-        data = json.loads(cred_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return [
-            UsageGroup(
-                provider="claude",
-                group_id="claude",
-                name="Claude",
-                error=f"인증 파일 읽기 실패: {exc}",
+                error=cred_error or "인증 정보를 읽을 수 없습니다",
             )
         ]
 

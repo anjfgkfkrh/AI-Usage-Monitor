@@ -11,6 +11,7 @@ from ai_usage_monitor.models import (
     ProviderLocalStats,
     TokenWindowStats,
 )
+from ai_usage_monitor.providers.claude import claude_config_dir
 
 CACHE_VERSION = 2
 RECENT_EVENT_HORIZON_SECONDS = 120 * 86_400  # 120 days (supports wide terminals in 1d step mode)
@@ -396,9 +397,9 @@ def _save_cache(cache_path: Path, files: dict[str, Any]) -> None:
         pass
 
 
-def _discover_files(provider: str, home: Path) -> list[Path]:
+def _discover_files(provider: str, home: Path, *, explicit_home: bool = False) -> list[Path]:
     if provider == "claude":
-        base = home / ".claude" / "projects"
+        base = claude_config_dir(home if explicit_home else None) / "projects"
         return list(base.glob("*/*.jsonl")) if base.exists() else []
     if provider == "codex":
         base = home / ".codex" / "sessions"
@@ -449,7 +450,7 @@ def collect_local_usage_stats(
         models_7d: dict[str, list[Any]] = defaultdict(lambda: [0, 0, 0.0])  # [tokens, turns, cost]
         recent_events: list[tuple[int, int, float]] = []
 
-        for fpath in _discover_files(provider, home):
+        for fpath in _discover_files(provider, home, explicit_home=home_dir is not None):
             try:
                 st = fpath.stat()
             except OSError:
