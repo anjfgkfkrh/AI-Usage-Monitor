@@ -469,9 +469,6 @@ def print_report(
 def _make_watch_footer(
     seconds_left: int,
     refreshing: bool = False,
-    *,
-    scroll_offset: int = 0,
-    max_scroll: int = 0,
 ) -> Text:
     text = Text()
     if refreshing:
@@ -480,9 +477,6 @@ def _make_watch_footer(
         text.append("Auto-refresh: 1m", style="dim")
         text.append("  |  ", style="dim")
         text.append(f"Next: {seconds_left}s", style="cyan")
-    if max_scroll > 0:
-        text.append("  |  ", style="dim")
-        text.append(f"↑↓ {scroll_offset}/{max_scroll}", style="bold cyan")
     text.append("  |  ", style="dim")
     text.append("[t]", style="bold white")
     text.append(" 단위  ", style="dim")
@@ -554,8 +548,6 @@ def build_watch_frame(
     footer = _make_watch_footer(
         seconds_left,
         refreshing=refreshing,
-        scroll_offset=clamped,
-        max_scroll=max_scroll,
     )
     return _ScrollableViewport(visible, footer), clamped, max_scroll
 
