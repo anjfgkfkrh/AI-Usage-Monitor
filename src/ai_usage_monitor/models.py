@@ -194,6 +194,7 @@ class ProviderLocalStats:
     last_7d: TokenWindowStats = field(default_factory=TokenWindowStats)
     all_time: TokenWindowStats = field(default_factory=TokenWindowStats)
     top_models_7d: list[ModelTokenSummary] = field(default_factory=list)
+    recent_events: list[tuple[int, int, float]] = field(default_factory=list)  # (epoch_sec, total_tokens, cost_usd)
 
     def to_dict(self) -> dict[str, Any]:
         return {

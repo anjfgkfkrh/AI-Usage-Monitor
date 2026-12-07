@@ -3,7 +3,7 @@ from __future__ import annotations
 import select
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable
 
 from rich.console import Console, Group
@@ -13,10 +13,17 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
+from ai_usage_monitor.chart import (
+    TIME_WINDOWS,
+    next_time_window,
+    render_usage_chart_section,
+    toggle_chart_metric,
+)
 from ai_usage_monitor.models import ProviderLocalStats, TokenWindowStats, UsageGroup, UsageReport
 
 BAR_WIDTH = 20
 WATCH_INTERVAL_SECONDS = 60
+LOCAL_GRAPH_REFRESH_SECONDS = 2.0
 
 
 def usage_color(percent: float) -> str:
@@ -266,6 +273,10 @@ def _render_local_stats_section(
 def build_report_renderable(
     report: UsageReport,
     footer: Text | None = None,
+    *,
+    chart_window: str = "1h",
+    chart_metric: str = "cost",
+    chart_now: datetime | None = None,
 ) -> Panel:
     local_updated = report.fetched_at.astimezone().strftime("%H:%M:%S")
     subtitle_text = f"Updated: {local_updated} (cached)" if report.cached else f"Updated: {local_updated}"
@@ -311,6 +322,14 @@ def build_report_renderable(
         sections.extend(_render_group_extras(group))
 
     sections.extend(_render_local_stats_section(report.local_stats))
+    sections.extend(
+        render_usage_chart_section(
+            report.local_stats,
+            window=chart_window,
+            metric=chart_metric,
+            now=chart_now or datetime.now(timezone.utc),
+        )
+    )
 
     if footer is not None:
         sections.append(Text(""))
@@ -326,9 +345,21 @@ def build_report_renderable(
     )
 
 
-def print_report(report: UsageReport, console: Console | None = None) -> None:
+def print_report(
+    report: UsageReport,
+    console: Console | None = None,
+    *,
+    chart_window: str = "1h",
+    chart_metric: str = "cost",
+) -> None:
     target = console or Console()
-    target.print(build_report_renderable(report))
+    target.print(
+        build_report_renderable(
+            report,
+            chart_window=chart_window,
+            chart_metric=chart_metric,
+        )
+    )
 
 
 def _make_watch_footer(seconds_left: int, refreshing: bool = False) -> Text:
@@ -340,6 +371,10 @@ def _make_watch_footer(seconds_left: int, refreshing: bool = False) -> Text:
         text.append("  |  ", style="dim")
         text.append(f"Next: {seconds_left}s", style="cyan")
     text.append("  |  ", style="dim")
+    text.append("[t]", style="bold white")
+    text.append(" 범위  ", style="dim")
+    text.append("[m]", style="bold white")
+    text.append(" 비용/토큰  ", style="dim")
     text.append("[r]", style="bold white")
     text.append(" Refresh  ", style="dim")
     text.append("[q]", style="bold white")
@@ -351,11 +386,18 @@ def run_watch_mode(
     fetch_fn: Callable[[bool], UsageReport],
     interval: int = WATCH_INTERVAL_SECONDS,
     console: Console | None = None,
+    *,
+    refresh_local_fn: Callable[[], dict[str, ProviderLocalStats]] | None = None,
+    chart_window: str = "1h",
+    chart_metric: str = "cost",
+    local_refresh_interval: float = LOCAL_GRAPH_REFRESH_SECONDS,
 ) -> None:
     target = console or Console()
     is_tty = sys.stdin.isatty()
     old_settings = None
     termios_mod = None
+    active_window = chart_window
+    active_metric = chart_metric
 
     if is_tty:
         try:
@@ -371,10 +413,17 @@ def run_watch_mode(
 
     try:
         report = fetch_fn(False)
-        next_refresh = time.monotonic() + interval
+        now_mono = time.monotonic()
+        next_refresh = now_mono + interval
+        next_local_refresh = now_mono + local_refresh_interval
 
         with Live(
-            build_report_renderable(report, _make_watch_footer(interval)),
+            build_report_renderable(
+                report,
+                _make_watch_footer(interval),
+                chart_window=active_window,
+                chart_metric=active_metric,
+            ),
             console=target,
             screen=True,
             auto_refresh=False,
@@ -395,24 +444,48 @@ def run_watch_mode(
                 if key in ("q", "Q", "\x03"):
                     break
 
+                if key in ("t", "T", "]"):
+                    active_window = next_time_window(active_window, 1)
+                elif key == "[":
+                    active_window = next_time_window(active_window, -1)
+                elif key and key in "1234567":
+                    idx = int(key) - 1
+                    if 0 <= idx < len(TIME_WINDOWS):
+                        active_window = TIME_WINDOWS[idx]
+                elif key in ("m", "M"):
+                    active_metric = toggle_chart_metric(active_metric)
+
                 manual_refresh = key in ("r", "R")
-                timer_refresh = time.monotonic() >= next_refresh
+                now_mono = time.monotonic()
+                timer_refresh = now_mono >= next_refresh
                 if manual_refresh or timer_refresh:
                     live.update(
                         build_report_renderable(
                             report,
                             _make_watch_footer(0, refreshing=True),
+                            chart_window=active_window,
+                            chart_metric=active_metric,
                         ),
                         refresh=True,
                     )
                     report = fetch_fn(manual_refresh)
-                    next_refresh = time.monotonic() + interval
+                    now_mono = time.monotonic()
+                    next_refresh = now_mono + interval
+                    next_local_refresh = now_mono + local_refresh_interval
                     remaining = interval
+                elif refresh_local_fn is not None and now_mono >= next_local_refresh:
+                    try:
+                        report.local_stats = refresh_local_fn()
+                    except Exception:
+                        pass
+                    next_local_refresh = now_mono + local_refresh_interval
 
                 live.update(
                     build_report_renderable(
                         report,
                         _make_watch_footer(remaining),
+                        chart_window=active_window,
+                        chart_metric=active_metric,
                     ),
                     refresh=True,
                 )

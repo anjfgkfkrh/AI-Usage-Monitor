@@ -6,11 +6,14 @@ import sys
 from typing import Sequence
 
 from ai_usage_monitor import __version__
+from ai_usage_monitor.chart import CHART_METRICS, TIME_WINDOWS
 from ai_usage_monitor.fetcher import (
     DEFAULT_CACHE_TTL_SECONDS,
+    detect_available_providers,
     fetch_usage_report,
     normalize_providers,
 )
+from ai_usage_monitor.local_stats import collect_local_usage_stats
 from ai_usage_monitor.ui import WATCH_INTERVAL_SECONDS, print_report, run_watch_mode
 
 
@@ -45,6 +48,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Filter by provider (claude, codex/gpt, antigravity/gemini). Can be repeated.",
     )
     parser.add_argument(
+        "--range",
+        dest="chart_window",
+        choices=TIME_WINDOWS,
+        default="1h",
+        help="Graph X-axis time range (default: 1h).",
+    )
+    parser.add_argument(
+        "--metric",
+        dest="chart_metric",
+        choices=CHART_METRICS,
+        default="cost",
+        help="Graph Y-axis metric: cost or tokens (default: cost).",
+    )
+    parser.add_argument(
         "-v",
         "--version",
         action="version",
@@ -73,7 +90,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 providers,
                 cache_ttl=0.0 if force else DEFAULT_CACHE_TTL_SECONDS,
             ),
+            refresh_local_fn=lambda: collect_local_usage_stats(
+                providers if providers else detect_available_providers()
+            ),
             interval=WATCH_INTERVAL_SECONDS,
+            chart_window=args.chart_window,
+            chart_metric=args.chart_metric,
         )
         return 0
 
@@ -83,7 +105,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         return 0
 
-    print_report(report)
+    print_report(
+        report,
+        chart_window=args.chart_window,
+        chart_metric=args.chart_metric,
+    )
     return 0
 
 

@@ -12,7 +12,8 @@ from ai_usage_monitor.models import (
     TokenWindowStats,
 )
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
+RECENT_EVENT_HORIZON_SECONDS = 90_000  # 25 hours (covers 1d chart + buffer)
 
 PROVIDER_LABELS: dict[str, str] = {
     "claude": "Claude Code",
@@ -25,16 +26,17 @@ def default_local_stats_cache_path() -> Path:
     return Path.home() / ".cache" / "ai-usage-monitor" / "local_stats_cache.json"
 
 
-def _parse_local_date(ts: str | None, fallback_mtime: float) -> str:
+def _parse_epoch_and_local_date(ts: str | None, fallback_mtime: float) -> tuple[int, str]:
     if ts:
         try:
             dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone().date().isoformat()
+            return int(dt.timestamp()), dt.astimezone().date().isoformat()
         except ValueError:
             pass
-    return datetime.fromtimestamp(fallback_mtime, tz=timezone.utc).astimezone().date().isoformat()
+    dt = datetime.fromtimestamp(fallback_mtime, tz=timezone.utc)
+    return int(dt.timestamp()), dt.astimezone().date().isoformat()
 
 
 def _model_rates_per_million(model: str) -> tuple[float, float, float, float]:
@@ -121,17 +123,51 @@ def _add_entry(
     bucket["web_searches"] += max(0, web_searches)
 
 
-def parse_claude_session_file(path: Path) -> dict[str, dict[str, dict[str, int]]]:
-    """Parse a Claude Code session JSONL file into {day: {model: stats}}."""
+def _record_event(
+    events_by_sec: dict[int, list[Any]],
+    ts_sec: int,
+    model: str,
+    inp: int,
+    cache_read: int,
+    cache_write: int,
+    out: int,
+) -> None:
+    total_tokens = max(0, inp) + max(0, cache_read) + max(0, cache_write) + max(0, out)
+    if total_tokens <= 0:
+        return
+    cost_usd = estimate_cost_usd(
+        model,
+        max(0, inp),
+        max(0, cache_read),
+        max(0, cache_write),
+        max(0, out),
+    )
+    acc = events_by_sec.get(ts_sec)
+    if acc is None:
+        events_by_sec[ts_sec] = [total_tokens, cost_usd]
+    else:
+        acc[0] += total_tokens
+        acc[1] += cost_usd
+
+
+def _finalize_events(events_by_sec: dict[int, list[Any]]) -> list[list[Any]]:
+    return [
+        [ts_sec, vals[0], round(vals[1], 6)]
+        for ts_sec, vals in sorted(events_by_sec.items())
+    ]
+
+
+def parse_claude_session_file(path: Path) -> tuple[dict[str, dict[str, dict[str, int]]], list[list[Any]]]:
+    """Parse a Claude Code session JSONL file into ({day: {model: stats}}, [[ts, tokens, cost], ...])."""
     fallback_mtime = path.stat().st_mtime
     # Deduplicate streaming chunks by message.id, keeping the final/largest usage record
-    seen_msgs: dict[str, tuple[str, str, int, int, int, int, int, int]] = {}
-    anon_records: list[tuple[str, str, int, int, int, int, int, int]] = []
+    seen_msgs: dict[str, tuple[int, str, str, int, int, int, int, int, int]] = {}
+    anon_records: list[tuple[int, str, str, int, int, int, int, int, int]] = []
 
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return {}
+        return {}, []
 
     for line in text.splitlines():
         if '"usage"' not in line:
@@ -149,7 +185,7 @@ def parse_claude_session_file(path: Path) -> dict[str, dict[str, dict[str, int]]
         if not isinstance(usage, dict):
             continue
 
-        day_key = _parse_local_date(obj.get("timestamp"), fallback_mtime)
+        ts_sec, day_key = _parse_epoch_and_local_date(obj.get("timestamp"), fallback_mtime)
         model = str(msg.get("model") or "claude")
         inp = int(usage.get("input_tokens") or 0)
         cache_read = int(usage.get("cache_read_input_tokens") or 0)
@@ -168,20 +204,21 @@ def parse_claude_session_file(path: Path) -> dict[str, dict[str, dict[str, int]]
             else 0
         )
 
-        record = (day_key, model, inp, cache_read, cache_write, out, reasoning, web_searches)
+        record = (ts_sec, day_key, model, inp, cache_read, cache_write, out, reasoning, web_searches)
         msg_id = msg.get("id")
         if isinstance(msg_id, str) and msg_id:
             prev = seen_msgs.get(msg_id)
             if prev is None or (inp + cache_read + cache_write + out) >= (
-                prev[2] + prev[3] + prev[4] + prev[5]
+                prev[3] + prev[4] + prev[5] + prev[6]
             ):
                 seen_msgs[msg_id] = record
         else:
             anon_records.append(record)
 
     days: dict[str, dict[str, dict[str, int]]] = {}
+    events_by_sec: dict[int, list[Any]] = {}
     for rec in list(seen_msgs.values()) + anon_records:
-        day_key, model, inp, cache_read, cache_write, out, reasoning, web_searches = rec
+        ts_sec, day_key, model, inp, cache_read, cache_write, out, reasoning, web_searches = rec
         _add_entry(
             days,
             day_key,
@@ -194,18 +231,20 @@ def parse_claude_session_file(path: Path) -> dict[str, dict[str, dict[str, int]]
             reasoning=reasoning,
             web_searches=web_searches,
         )
-    return days
+        _record_event(events_by_sec, ts_sec, model, inp, cache_read, cache_write, out)
+    return days, _finalize_events(events_by_sec)
 
 
-def parse_codex_session_file(path: Path) -> dict[str, dict[str, dict[str, int]]]:
-    """Parse a Codex CLI session JSONL file into {day: {model: stats}}."""
+def parse_codex_session_file(path: Path) -> tuple[dict[str, dict[str, dict[str, int]]], list[list[Any]]]:
+    """Parse a Codex CLI session JSONL file into ({day: {model: stats}}, [[ts, tokens, cost], ...])."""
     fallback_mtime = path.stat().st_mtime
     days: dict[str, dict[str, dict[str, int]]] = {}
+    events_by_sec: dict[int, list[Any]] = {}
 
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return {}
+        return {}, []
 
     current_model = "codex"
     prev_total_tuple: tuple[int, int, int, int, int] | None = None
@@ -274,7 +313,7 @@ def parse_codex_session_file(path: Path) -> dict[str, dict[str, dict[str, int]]]
 
         # Codex input_tokens includes cached_input_tokens
         uncached_in = max(0, d_in - d_cr - d_cw)
-        day_key = _parse_local_date(obj.get("timestamp"), fallback_mtime)
+        ts_sec, day_key = _parse_epoch_and_local_date(obj.get("timestamp"), fallback_mtime)
         _add_entry(
             days,
             day_key,
@@ -286,19 +325,21 @@ def parse_codex_session_file(path: Path) -> dict[str, dict[str, dict[str, int]]]
             out=d_out,
             reasoning=d_reas,
         )
+        _record_event(events_by_sec, ts_sec, current_model, uncached_in, d_cr, d_cw, d_out)
 
-    return days
+    return days, _finalize_events(events_by_sec)
 
 
-def parse_antigravity_transcript_file(path: Path) -> dict[str, dict[str, dict[str, int]]]:
-    """Parse an Antigravity CLI transcript.jsonl file into {day: {model: stats}}."""
+def parse_antigravity_transcript_file(path: Path) -> tuple[dict[str, dict[str, dict[str, int]]], list[list[Any]]]:
+    """Parse an Antigravity CLI transcript.jsonl file into ({day: {model: stats}}, [[ts, tokens, cost], ...])."""
     fallback_mtime = path.stat().st_mtime
     days: dict[str, dict[str, dict[str, int]]] = {}
+    events_by_sec: dict[int, list[Any]] = {}
 
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return {}
+        return {}, []
 
     for line in text.splitlines():
         if '"PLANNER_RESPONSE"' not in line:
@@ -316,7 +357,7 @@ def parse_antigravity_transcript_file(path: Path) -> dict[str, dict[str, dict[st
         if inp == 0 and cache_read == 0 and out == 0:
             continue
 
-        day_key = _parse_local_date(obj.get("created_at"), fallback_mtime)
+        ts_sec, day_key = _parse_epoch_and_local_date(obj.get("created_at"), fallback_mtime)
         model = str(obj.get("model") or "antigravity")
         _add_entry(
             days,
@@ -329,8 +370,9 @@ def parse_antigravity_transcript_file(path: Path) -> dict[str, dict[str, dict[st
             out=out,
             reasoning=0,
         )
+        _record_event(events_by_sec, ts_sec, model, inp, cache_read, 0, out)
 
-    return days
+    return days, _finalize_events(events_by_sec)
 
 
 def _load_cache(cache_path: Path) -> dict[str, Any]:
@@ -380,10 +422,14 @@ def collect_local_usage_stats(
     home_dir: Path | None = None,
     cache_path: Path | None = None,
     today: date | None = None,
+    now: datetime | None = None,
 ) -> dict[str, ProviderLocalStats]:
     home = home_dir or Path.home()
     c_path = cache_path or default_local_stats_cache_path()
-    ref_today = today or datetime.now().astimezone().date()
+    ref_now = now or datetime.now(timezone.utc)
+    now_epoch = int(ref_now.timestamp())
+    recent_cutoff = now_epoch - RECENT_EVENT_HORIZON_SECONDS
+    ref_today = today or ref_now.astimezone().date()
     today_str = ref_today.isoformat()
     week_start_str = (ref_today - timedelta(days=6)).isoformat()
 
@@ -401,6 +447,7 @@ def collect_local_usage_stats(
         week_stats = TokenWindowStats()
         all_stats = TokenWindowStats()
         models_7d: dict[str, list[Any]] = defaultdict(lambda: [0, 0, 0.0])  # [tokens, turns, cost]
+        recent_events: list[tuple[int, int, float]] = []
 
         for fpath in _discover_files(provider, home):
             try:
@@ -415,16 +462,25 @@ def collect_local_usage_stats(
                 and cached_entry.get("mtime_ns") == st.st_mtime_ns
                 and cached_entry.get("size") == st.st_size
                 and isinstance(cached_entry.get("days"), dict)
+                and isinstance(cached_entry.get("events"), list)
             ):
                 days_data = cached_entry["days"]
+                events_data = cached_entry["events"]
             else:
-                days_data = parser(fpath)
+                days_data, events_data = parser(fpath)
                 cached_files[key] = {
                     "mtime_ns": st.st_mtime_ns,
                     "size": st.st_size,
                     "days": days_data,
+                    "events": events_data,
                 }
                 cache_dirty = True
+
+            for ev in events_data:
+                if isinstance(ev, list) and len(ev) >= 3:
+                    ev_ts = int(ev[0])
+                    if ev_ts >= recent_cutoff:
+                        recent_events.append((ev_ts, int(ev[1]), float(ev[2])))
 
             if not days_data:
                 continue
@@ -512,6 +568,7 @@ def collect_local_usage_stats(
             )[:3]
         ]
 
+        recent_events.sort(key=lambda item: item[0])
         results[provider] = ProviderLocalStats(
             provider=provider,
             label=PROVIDER_LABELS.get(provider, provider.capitalize()),
@@ -519,6 +576,7 @@ def collect_local_usage_stats(
             last_7d=week_stats,
             all_time=all_stats,
             top_models_7d=top_models,
+            recent_events=recent_events,
         )
 
     if cache_dirty:

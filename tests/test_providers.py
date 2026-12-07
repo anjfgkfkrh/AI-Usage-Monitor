@@ -8,6 +8,15 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from ai_usage_monitor.chart import (
+    TIME_WINDOWS,
+    build_time_series,
+    next_time_window,
+    nice_max_value,
+    render_usage_chart_section,
+    toggle_chart_metric,
+)
+from ai_usage_monitor.cli import build_parser
 from ai_usage_monitor.fetcher import (
     detect_available_providers,
     fetch_usage_report,
@@ -477,6 +486,70 @@ class ProviderParsingTests(unittest.TestCase):
                 self.assertEqual(called, ["claude"])
                 self.assertEqual([g.provider for g in report.groups], ["claude"])
                 self.assertEqual(list(report.local_stats.keys()), ["claude"])
+
+    def test_realtime_usage_chart_bucketing_scaling_and_render(self) -> None:
+        from ai_usage_monitor.models import ProviderLocalStats
+
+        now = datetime(2026, 12, 7, 14, 0, 0, tzinfo=timezone.utc)
+        now_ts = int(now.timestamp())
+        stats = {
+            "claude": ProviderLocalStats(
+                provider="claude",
+                label="Claude Code",
+                recent_events=[
+                    (now_ts - 1800, 100_000, 0.45),
+                    (now_ts - 600, 250_000, 1.25),
+                    (now_ts - 10, 50_000, 0.20),
+                ],
+            ),
+            "codex": ProviderLocalStats(
+                provider="codex",
+                label="Codex CLI",
+                recent_events=[
+                    (now_ts - 600, 120_000, 0.35),
+                    (now_ts - 30, 80_000, 0.15),
+                ],
+            ),
+            "antigravity": ProviderLocalStats(
+                provider="antigravity",
+                label="Antigravity",
+                recent_events=[],
+            ),
+        }
+
+        # Verify all 7 requested X-axis windows work
+        self.assertEqual(TIME_WINDOWS, ("1m", "5m", "10m", "30m", "1h", "12h", "1d"))
+        self.assertEqual(next_time_window("1m"), "5m")
+        self.assertEqual(next_time_window("1d"), "1m")
+        self.assertEqual(next_time_window("1m", -1), "1d")
+        self.assertEqual(toggle_chart_metric("cost"), "tokens")
+        self.assertEqual(toggle_chart_metric("tokens"), "cost")
+
+        # Verify relative Y-axis auto-scaling changes with peak values
+        self.assertAlmostEqual(nice_max_value(0.12, "cost"), 0.15)
+        self.assertAlmostEqual(nice_max_value(1.25, "cost"), 1.5)
+        self.assertAlmostEqual(nice_max_value(180_000, "tokens"), 200_000.0)
+
+        for win in TIME_WINDOWS:
+            series_cost, _, _ = build_time_series(stats, window=win, metric="cost", now=now)
+            self.assertEqual(set(series_cost.keys()), {"claude", "codex", "antigravity"})
+            rendered = render_usage_chart_section(stats, window=win, metric="cost", now=now)
+            self.assertGreater(len(rendered), 10)
+
+        # In 1m window, only events within last 60s are counted
+        series_1m, _, _ = build_time_series(stats, window="1m", metric="tokens", now=now)
+        self.assertEqual(sum(series_1m["claude"]), 50_000.0)
+        self.assertEqual(sum(series_1m["codex"]), 80_000.0)
+        self.assertEqual(sum(series_1m["antigravity"]), 0.0)
+
+        # In 1h window, all 3 Claude events are counted
+        series_1h, _, _ = build_time_series(stats, window="1h", metric="cost", now=now)
+        self.assertAlmostEqual(sum(series_1h["claude"]), 1.90, places=4)
+
+        # CLI flags parse cleanly
+        args = build_parser().parse_args(["--range", "12h", "--metric", "tokens"])
+        self.assertEqual(args.chart_window, "12h")
+        self.assertEqual(args.chart_metric, "tokens")
 
 
 if __name__ == "__main__":
