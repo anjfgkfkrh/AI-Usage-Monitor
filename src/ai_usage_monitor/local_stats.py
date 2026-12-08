@@ -13,7 +13,7 @@ from ai_usage_monitor.models import (
 )
 from ai_usage_monitor.providers.claude import claude_config_dir
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 RECENT_EVENT_HORIZON_SECONDS = 120 * 86_400  # 120 days (supports wide terminals in 1d step mode)
 
 PROVIDER_LABELS: dict[str, str] = {
@@ -43,6 +43,8 @@ def _parse_epoch_and_local_date(ts: str | None, fallback_mtime: float) -> tuple[
 def _model_rates_per_million(model: str) -> tuple[float, float, float, float]:
     """Return estimated (input, cache_read, cache_write, output) USD per 1M tokens."""
     m = (model or "").lower()
+    if "fable" in m:
+        return (8.0, 0.8, 10.0, 40.0)
     if "opus" in m:
         return (5.0, 0.5, 6.25, 25.0)
     if "sonnet" in m:

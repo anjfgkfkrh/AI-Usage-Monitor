@@ -185,6 +185,34 @@ def _parse_iso_dt(value: str | None) -> datetime | None:
         return None
 
 
+def _extract_scoped_limit_identity(scope: Any) -> tuple[str, str] | None:
+    if not isinstance(scope, dict):
+        return None
+    for key in ("model", "surface"):
+        target = scope.get(key)
+        raw_name: str | None = None
+        if isinstance(target, dict):
+            for field in ("display_name", "name", "id"):
+                val = target.get(field)
+                if isinstance(val, str) and val.strip():
+                    raw_name = val.strip()
+                    break
+        elif isinstance(target, str) and target.strip():
+            raw_name = target.strip()
+        if raw_name:
+            slug = "".join(ch if ch.isalnum() else "_" for ch in raw_name.lower()).strip("_")
+            if slug:
+                return slug, raw_name
+    return None
+
+
+def _format_scoped_weekly_label(display_name: str) -> str:
+    clean = display_name.strip()
+    if len(clean) <= 6:
+        return f"{clean} 7d"
+    return clean[:9]
+
+
 def parse_claude_payload(
     payload: dict[str, Any],
     plan: str | None = None,
@@ -221,6 +249,41 @@ def parse_claude_payload(
                 reset_at=_parse_iso_dt(seven_day.get("resets_at")),
             )
         )
+
+    scoped_slugs: set[str] = set()
+    limits = payload.get("limits")
+    if isinstance(limits, list):
+        for item in limits:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("kind")
+            scope = item.get("scope")
+            if kind != "weekly_scoped" and not (item.get("group") == "weekly" and isinstance(scope, dict)):
+                continue
+            identity = _extract_scoped_limit_identity(scope)
+            if identity is None:
+                continue
+            slug, display_name = identity
+            if slug in scoped_slugs:
+                continue
+            used = item.get("percent_precise")
+            if used is None:
+                used = item.get("percent")
+            if used is None:
+                used = item.get("utilization_precise")
+            if used is None:
+                used = item.get("utilization")
+            if used is None:
+                continue
+            scoped_slugs.add(slug)
+            buckets.append(
+                UsageBucket(
+                    window=f"weekly_{slug}",
+                    label=_format_scoped_weekly_label(display_name),
+                    used_percent=float(used),
+                    reset_at=_parse_iso_dt(item.get("resets_at")),
+                )
+            )
 
     extras: dict[str, Any] = {}
 
@@ -263,6 +326,8 @@ def parse_claude_payload(
         ("seven_day_oauth_apps", "Weekly OAuth Apps"),
         ("seven_day_cowork", "Weekly Cowork"),
     ):
+        if key.removeprefix("seven_day_") in scoped_slugs:
+            continue
         item = payload.get(key)
         if isinstance(item, dict):
             used = item.get("utilization_precise")

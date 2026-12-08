@@ -1265,6 +1265,88 @@ class ProviderParsingTests(unittest.TestCase):
                 self.assertAlmostEqual(groups[0].buckets[0].used_percent, 12.5)
                 self.assertAlmostEqual(groups[0].buckets[1].used_percent, 34.0)
 
+    def test_claude_fable_weekly_scoped_bucket_and_pricing(self) -> None:
+        from ai_usage_monitor.local_stats import estimate_cost_breakdown_usd
+
+        payload = {
+            "five_hour": {
+                "utilization": 20.0,
+                "utilization_precise": 20.5,
+                "resets_at": "2026-12-08T14:00:00+00:00",
+            },
+            "seven_day": {
+                "utilization": 45.0,
+                "utilization_precise": 45.2,
+                "resets_at": "2026-12-12T22:00:00+00:00",
+            },
+            "seven_day_opus": {
+                "utilization_precise": 30.0,
+                "resets_at": "2026-12-12T22:00:00+00:00",
+            },
+            "limits": [
+                {
+                    "kind": "session",
+                    "group": "session",
+                    "percent": 20,
+                    "percent_precise": 20.5,
+                    "resets_at": "2026-12-08T14:00:00+00:00",
+                    "scope": None,
+                    "is_active": True,
+                },
+                {
+                    "kind": "weekly_all",
+                    "group": "weekly",
+                    "percent": 45,
+                    "percent_precise": 45.2,
+                    "resets_at": "2026-12-12T22:00:00+00:00",
+                    "scope": None,
+                    "is_active": True,
+                },
+                {
+                    "kind": "weekly_scoped",
+                    "group": "weekly",
+                    "percent": 77,
+                    "percent_precise": 77.4,
+                    "resets_at": "2026-12-12T22:00:00+00:00",
+                    "scope": {
+                        "model": {"id": None, "display_name": "Fable"},
+                        "surface": None,
+                    },
+                    "is_active": True,
+                },
+                {
+                    "kind": "weekly_scoped",
+                    "group": "weekly",
+                    "percent": 30,
+                    "percent_precise": 30.0,
+                    "resets_at": "2026-12-12T22:00:00+00:00",
+                    "scope": {
+                        "model": {"id": None, "display_name": "Opus"},
+                        "surface": None,
+                    },
+                    "is_active": True,
+                },
+            ],
+        }
+        group = parse_claude_payload(payload, plan="max")
+        self.assertEqual([b.window for b in group.buckets], ["5h", "weekly", "weekly_fable", "weekly_opus"])
+        self.assertEqual([b.label for b in group.buckets], ["5h Limit", "Weekly", "Fable 7d", "Opus 7d"])
+        self.assertAlmostEqual(group.buckets[2].used_percent, 77.4)
+        self.assertIsNotNone(group.buckets[2].reset_at)
+        # seven_day_opus should not be duplicated into additional_limits when already in weekly_scoped
+        self.assertNotIn("additional_limits", group.extras)
+
+        # Verify Fable estimated API pricing ($8 in, $0.8 cache_read, $10 cache_write, $40 out per 1M)
+        total_usd, cache_usd = estimate_cost_breakdown_usd(
+            "claude-fable-5-2",
+            input_tokens=1_000_000,
+            cache_read_tokens=1_000_000,
+            cache_write_tokens=1_000_000,
+            output_tokens=1_000_000,
+        )
+        self.assertAlmostEqual(cache_usd, 10.8, places=4)
+        self.assertAlmostEqual(total_usd, 58.8, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
