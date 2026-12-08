@@ -13,7 +13,7 @@ from ai_usage_monitor.models import (
 )
 from ai_usage_monitor.providers.claude import claude_config_dir
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 RECENT_EVENT_HORIZON_SECONDS = 120 * 86_400  # 120 days (supports wide terminals in 1d step mode)
 
 PROVIDER_LABELS: dict[str, str] = {
@@ -42,23 +42,69 @@ def _parse_epoch_and_local_date(ts: str | None, fallback_mtime: float) -> tuple[
 
 def _model_rates_per_million(model: str) -> tuple[float, float, float, float]:
     """Return estimated (input, cache_read, cache_write, output) USD per 1M tokens."""
-    m = (model or "").lower()
+    m = (model or "").lower().strip()
+    if not m or m == "<synthetic>":
+        return (0.0, 0.0, 0.0, 0.0)
+
+    # Anthropic Claude (5.x generation & legacy 4.x)
     if "fable" in m:
-        return (8.0, 0.8, 10.0, 40.0)
+        if "5-1" in m or "5.1" in m or "5-0" in m or "5.0" in m:
+            return (10.0, 0.25, 12.5, 50.0)
+        return (8.0, 0.2, 10.0, 40.0)
     if "opus" in m:
+        if "opus-5" in m or "opus_5" in m or "opus 5" in m:
+            return (4.0, 0.2, 5.0, 20.0)
         return (5.0, 0.5, 6.25, 25.0)
     if "sonnet" in m:
+        if "sonnet-5" in m or "sonnet_5" in m or "sonnet 5" in m:
+            return (2.0, 0.1, 2.5, 10.0)
         return (3.0, 0.3, 3.75, 15.0)
     if "haiku" in m:
+        if "haiku-5" in m or "haiku_5" in m or "haiku 5" in m:
+            return (0.1, 0.01, 0.125, 0.5)
         return (1.0, 0.1, 1.25, 5.0)
-    if "mini" in m or "nano" in m or "spark" in m:
-        return (0.4, 0.04, 0.4, 1.6)
-    if "gpt" in m or "codex" in m or m.startswith("o1") or m.startswith("o3") or m.startswith("o4"):
-        return (2.5, 0.25, 2.5, 10.0)
-    if "flash" in m or "hydrogen" in m or "argon" in m or "lite" in m:
-        return (0.3, 0.03, 0.3, 2.5)
-    if "gemini" in m or "neon" in m or "carbon" in m or "orchestrator" in m:
+
+    # Google Gemini 4 (Carbon / Argon / Neon / Hydrogen) & Gemini 3 / 2.5
+    # Checked before "mini" because "gemini" contains the substring "mini".
+    if "carbon" in m or "argon" in m:
+        return (4.0, 0.2, 4.0, 20.0)
+    if "neon" in m:
+        return (3.0, 0.15, 3.0, 15.0)
+    if "hydrogen" in m:
+        return (1.5, 0.075, 1.5, 7.5)
+    if "gemini" in m or "flash" in m or "orchestrator" in m:
+        if "flash-lite" in m or "lite" in m:
+            return (0.25, 0.025, 0.25, 1.5)
+        if "gemini-3" in m or "gemini_3" in m:
+            if "flash" in m:
+                return (1.5, 0.15, 1.5, 7.5)
+            return (2.0, 0.2, 2.0, 12.0)
+        if "flash" in m:
+            return (0.3, 0.03, 0.3, 2.5)
         return (1.25, 0.125, 1.25, 10.0)
+
+    # OpenAI GPT-6 family (Astra / Sol / Terra / Luna)
+    if "astra" in m:
+        return (8.0, 0.4, 8.0, 40.0)
+    if "sol" in m and ("gpt" in m or "codex" in m or m.startswith("sol")):
+        return (2.0, 0.1, 2.0, 10.0)
+    if "terra" in m:
+        return (1.0, 0.05, 1.0, 5.0)
+    if "luna" in m:
+        return (0.1, 0.01, 0.1, 0.5)
+
+    # OpenAI GPT-5 / Codex / o-series
+    if "nano" in m:
+        return (0.2, 0.02, 0.2, 1.25)
+    if "mini" in m or "spark" in m:
+        return (0.75, 0.075, 0.75, 4.5)
+    if "codex" in m:
+        return (2.5, 0.25, 2.5, 20.0)
+    if "gpt-5.4" in m or "gpt-5-4" in m:
+        return (2.5, 0.25, 2.5, 15.0)
+    if "gpt" in m or m.startswith("o1") or m.startswith("o3") or m.startswith("o4"):
+        return (2.5, 0.25, 2.5, 10.0)
+
     # Generic fallback
     return (2.0, 0.2, 2.5, 10.0)
 

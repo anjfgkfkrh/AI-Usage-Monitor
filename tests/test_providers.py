@@ -1336,16 +1336,32 @@ class ProviderParsingTests(unittest.TestCase):
         # seven_day_opus should not be duplicated into additional_limits when already in weekly_scoped
         self.assertNotIn("additional_limits", group.extras)
 
-        # Verify Fable estimated API pricing ($8 in, $0.8 cache_read, $10 cache_write, $40 out per 1M)
-        total_usd, cache_usd = estimate_cost_breakdown_usd(
-            "claude-fable-5-2",
-            input_tokens=1_000_000,
-            cache_read_tokens=1_000_000,
-            cache_write_tokens=1_000_000,
-            output_tokens=1_000_000,
-        )
-        self.assertAlmostEqual(cache_usd, 10.8, places=4)
-        self.assertAlmostEqual(total_usd, 58.8, places=4)
+        # Verify 2026 API pricing across Claude 5.x, OpenAI GPT-6/Codex, and Gemini 4 models
+        pricing_cases = [
+            # (model, expected_cache_usd_for_1M_read+1M_write, expected_total_usd_for_1M_each)
+            ("claude-fable-5-2", 10.2, 58.2),
+            ("claude-opus-5-5", 5.2, 29.2),
+            ("claude-sonnet-5-5", 2.6, 14.6),
+            ("claude-haiku-5-5", 0.135, 0.735),
+            ("<synthetic>", 0.0, 0.0),
+            ("gpt-6.2-astra", 8.4, 56.4),
+            ("gpt-6.2-sol", 2.1, 14.1),
+            ("gpt-6-luna", 0.11, 0.71),
+            ("gpt-5.2-codex", 2.75, 25.25),
+            ("gemini-4-carbon", 4.2, 28.2),
+            ("gemini-4-neon-medium", 3.15, 21.15),
+            ("gemini-4-hydrogen-medium", 1.575, 10.575),
+        ]
+        for model_name, exp_cache, exp_total in pricing_cases:
+            total_usd, cache_usd = estimate_cost_breakdown_usd(
+                model_name,
+                input_tokens=1_000_000,
+                cache_read_tokens=1_000_000,
+                cache_write_tokens=1_000_000,
+                output_tokens=1_000_000,
+            )
+            self.assertAlmostEqual(cache_usd, exp_cache, places=4, msg=f"cache_usd mismatch for {model_name}")
+            self.assertAlmostEqual(total_usd, exp_total, places=4, msg=f"total_usd mismatch for {model_name}")
 
 
 if __name__ == "__main__":
