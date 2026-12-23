@@ -70,6 +70,14 @@ ai-usage -p gpt -p gemini
 ## MCP 서버 (`ai-usage-mcp`)
 Claude Code, Codex CLI, Antigravity CLI에서 `get_ai_usage` 도구로 사용량을 직접 조회할 수 있습니다 (60초 캐시 공유).
 
+토큰을 아끼기 위해 사용률과 초기화 시각만 짧은 텍스트로 반환합니다. 토큰/비용 통계는 `ai-usage --json`으로 확인하세요.
+
+```text
+사용률(초기화 시각, 로컬) · 12/23 13:04 기준
+claude: 5h 88.8% (14:30), weekly 9.4% (12/30 07:00)
+codex: 5h 75% (14:37), weekly 27% (12/29 13:10)
+```
+
 ```bash
 # stdio MCP 서버 실행 (각 CLI가 자동 실행)
 ai-usage-mcp

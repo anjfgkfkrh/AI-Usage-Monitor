@@ -24,7 +24,7 @@ from ai_usage_monitor.fetcher import (
     normalize_providers,
 )
 from ai_usage_monitor.local_stats import collect_local_usage_stats
-from ai_usage_monitor.mcp_server import get_ai_usage, mcp
+from ai_usage_monitor.mcp_server import format_compact_report, get_ai_usage, mcp
 from ai_usage_monitor.models import UsageBucket, UsageGroup, UsageReport
 from ai_usage_monitor.providers.antigravity import (
     parse_antigravity_credits_payload,
@@ -206,6 +206,129 @@ class ProviderParsingTests(unittest.TestCase):
     def test_mcp_server_tool_registered(self) -> None:
         self.assertEqual(mcp.name, "ai-usage-monitor")
         self.assertTrue(callable(get_ai_usage))
+
+    def test_compact_report_shows_only_usage_and_reset(self) -> None:
+        now = datetime(2026, 12, 23, 13, 4).astimezone()
+        report = UsageReport(
+            fetched_at=now,
+            groups=[
+                UsageGroup(
+                    provider="claude",
+                    group_id="claude",
+                    name="Claude (Pro)",
+                    buckets=[
+                        UsageBucket("5h", "5h Limit", 88.84, now.replace(hour=14, minute=30)),
+                        UsageBucket("weekly", "Weekly", 9.0, now.replace(day=30, hour=7, minute=0)),
+                        UsageBucket("weekly_fable", "Weekly Fable", 40.0),
+                    ],
+                    extras={"extra_usage": {"enabled": False, "used_amount": 0.0}},
+                ),
+                UsageGroup(
+                    provider="codex",
+                    group_id="codex",
+                    name="GPT",
+                    buckets=[UsageBucket("5h", "5h Limit", 0.0)],
+                    extras={
+                        "credits": {"has_credits": False, "unlimited": False, "balance": "0"},
+                        "spend_control": {"reached": False, "individual_limit": None},
+                    },
+                ),
+                UsageGroup(
+                    provider="antigravity",
+                    group_id="antigravity-3p",
+                    name="Antigravity",
+                    buckets=[UsageBucket("5h", "5h Limit", 0.0)],
+                    extras={"credits": {"remaining_credits": 0, "upgrade_uri": "https://example.com"}},
+                ),
+            ],
+        )
+        self.assertEqual(
+            format_compact_report(report),
+            "사용률(초기화 시각, 로컬) · 12/23 13:04 기준\n"
+            "claude: 5h 88.8% (14:30), weekly 9% (12/30 07:00), weekly_fable 40%\n"
+            "codex: 5h 0%\n"
+            "antigravity-3p: 5h 0%",
+        )
+
+    def test_compact_report_appends_exceptional_states(self) -> None:
+        now = datetime(2026, 12, 23, 13, 4).astimezone()
+        opus_reset = now.replace(hour=20, minute=0)
+        report = UsageReport(
+            fetched_at=now,
+            groups=[
+                UsageGroup(
+                    provider="claude",
+                    group_id="claude",
+                    name="Claude",
+                    buckets=[UsageBucket("5h", "5h Limit", 100.0)],
+                    stale=True,
+                    note="캐시 (5분 전)",
+                    extras={
+                        "extra_usage": {
+                            "enabled": True,
+                            "used_amount": 12.5,
+                            "limit_amount": 50,
+                            "currency": "USD",
+                            "spend_limit_reached": True,
+                        },
+                        "additional_limits": {
+                            "seven_day_opus": {
+                                "label": "Weekly Opus",
+                                "used_percent": 61.0,
+                                "resets_at": opus_reset.isoformat(),
+                            }
+                        },
+                    },
+                ),
+                UsageGroup(
+                    provider="codex",
+                    group_id="codex",
+                    name="GPT",
+                    buckets=[UsageBucket("5h", "5h Limit", 10.0)],
+                    extras={
+                        "credits": {
+                            "has_credits": True,
+                            "balance": "7",
+                            "overage_limit_reached": True,
+                            "reset_credits_available": 2,
+                        },
+                        "spend_control": {"reached": True},
+                    },
+                ),
+                UsageGroup(
+                    provider="antigravity",
+                    group_id="antigravity-3p",
+                    name="Antigravity",
+                    buckets=[UsageBucket("5h", "5h Limit", 0.0)],
+                    extras={"credits": {"remaining_credits": 300}},
+                ),
+                UsageGroup(provider="antigravity", group_id="antigravity", name="A", error="연결 오류"),
+            ],
+        )
+        self.assertEqual(
+            format_compact_report(report).splitlines()[1:],
+            [
+                "claude: 5h 100%, weekly_opus 61% (20:00)"
+                " | 추가 사용 12.5/50 USD | 추가 사용 한도 도달 | 캐시 (5분 전)",
+                "codex: 5h 10% | 크레딧 7 | 리셋 크레딧 2 | 크레딧 한도 도달 | 지출 한도 도달",
+                "antigravity-3p: 5h 0% | 크레딧 300",
+                "antigravity: 오류: 연결 오류",
+            ],
+        )
+
+    def test_compact_report_without_providers(self) -> None:
+        report = UsageReport(fetched_at=datetime.now(timezone.utc), groups=[])
+        self.assertEqual(format_compact_report(report), "조회 가능한 AI 서비스 없음")
+
+    def test_mcp_tool_returns_text_without_collecting_local_stats(self) -> None:
+        report = UsageReport(
+            fetched_at=datetime.now(timezone.utc),
+            groups=[UsageGroup("codex", "codex", "GPT", buckets=[UsageBucket("5h", "5h Limit", 10.0)])],
+        )
+        with patch("ai_usage_monitor.mcp_server.fetch_usage_report", return_value=report) as fetch:
+            result = get_ai_usage("gpt")
+        fetch.assert_called_once_with(["gpt"], include_local_stats=False)
+        self.assertEqual(result, format_compact_report(report))
 
     def test_claude_429_falls_back_to_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
