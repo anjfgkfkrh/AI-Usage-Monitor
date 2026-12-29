@@ -51,6 +51,9 @@ ai-usage
 # 실시간 자동 갱신 대시보드 (1분 단위 고정, r: 즉시 새로고침, q: 종료)
 ai-usage --watch
 
+# 시간 단위마다 한도를 몇 % 썼는지 보기 (percent-total: 누적 사용률, --limit weekly: 주간 한도)
+ai-usage --watch --metric percent
+
 # AI 에이전트 / 스크립트용 JSON 출력 (60초 이내 재호출 시 직전 조회 결과 반환)
 ai-usage --json
 
@@ -61,6 +64,14 @@ ai-usage --json --force
 ai-usage --json --provider claude
 ai-usage -p gpt -p gemini
 ```
+
+## 그래프
+`--watch`에서 `m`: 비용 → 토큰 → 단위당 사용 % → 누적 사용률 %, `w`: % 그래프에서 5시간/주간 한도 전환. Y축은 화면에 보이는 최댓값에 맞춰집니다.
+
+- **단위당 사용 %**: 각 시간 단위 동안 늘어난 한도 사용률. 한도가 초기화되면 초기화 뒤에 쓴 만큼을 셉니다. 범례는 구간 내 최댓값입니다.
+- **누적 사용률 %**: 그 시점까지의 사용률(게이지와 같은 값). 범례는 현재값입니다.
+
+사용률 %는 과거 기록을 제공하는 곳이 없어, 새로 조회할 때마다 `~/.cache/ai-usage-monitor/usage_history.jsonl`에 직접 기록합니다. 조회하지 않은 시간은 빈 구간이 되며, 3분 넘게 떨어져 있고 이웃한 시간 단위도 아닌 두 기록 사이의 증가량은 언제 썼는지 알 수 없어 단위당 그래프에 넣지 않습니다. 2일이 지난 기록은 1시간 간격으로 줄이고 90일까지 보관합니다(파일이 5MB를 넘을 때 정리). Claude의 모델별 주간 한도는 그래프에 표시하지 않습니다.
 
 ## 데이터 소스 (Zero-config)
 - **Claude**: `~/.claude/.credentials.json` (macOS는 Keychain `Claude Code-credentials`) → Anthropic OAuth Usage API

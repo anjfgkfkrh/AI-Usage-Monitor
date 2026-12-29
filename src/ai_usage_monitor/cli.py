@@ -6,7 +6,7 @@ import sys
 from typing import Sequence
 
 from ai_usage_monitor import __version__
-from ai_usage_monitor.chart import CHART_METRICS, TIME_WINDOWS
+from ai_usage_monitor.chart import CHART_LIMITS, CHART_METRICS, TIME_WINDOWS
 from ai_usage_monitor.fetcher import (
     DEFAULT_CACHE_TTL_SECONDS,
     detect_available_providers,
@@ -61,7 +61,14 @@ def build_parser() -> argparse.ArgumentParser:
         dest="chart_metric",
         choices=CHART_METRICS,
         default="cost",
-        help="Graph Y-axis metric: cost or tokens (default: cost).",
+        help="Graph Y-axis metric: cost, tokens, percent (limit %% used per time unit) or percent-total (cumulative used %%) (default: cost).",
+    )
+    parser.add_argument(
+        "--limit",
+        dest="chart_limit",
+        choices=CHART_LIMITS,
+        default="5h",
+        help="Which limit the percent graphs show (default: 5h).",
     )
     parser.add_argument(
         "-v",
@@ -115,6 +122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             interval=WATCH_INTERVAL_SECONDS,
             chart_window=args.chart_window,
             chart_metric=args.chart_metric,
+            chart_limit=args.chart_limit,
         )
         return 0
 
@@ -128,6 +136,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report,
         chart_window=args.chart_window,
         chart_metric=args.chart_metric,
+        chart_limit=args.chart_limit,
     )
     return 0
 

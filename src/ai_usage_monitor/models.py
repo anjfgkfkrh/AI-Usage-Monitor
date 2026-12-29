@@ -213,6 +213,7 @@ class UsageReport:
     groups: list[UsageGroup]
     cached: bool = False
     local_stats: dict[str, ProviderLocalStats] = field(default_factory=dict)
+    usage_history: list[Any] = field(default_factory=list)  # history.Sample; not part of to_dict()
 
     def to_dict(self) -> dict[str, Any]:
         total_today = TokenWindowStats()
