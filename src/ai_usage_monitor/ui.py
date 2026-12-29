@@ -19,6 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ai_usage_monitor.chart import (
+    PERCENT_METRICS,
     TIME_WINDOWS,
     next_time_window,
     render_usage_chart_section,
@@ -519,19 +520,17 @@ def _make_watch_footer(
         else:
             text.append("Refreshing...", style="bold yellow")
     else:
-        text.append("Auto-refresh: 1m", style="dim")
-        text.append("  |  ", style="dim")
         text.append(f"Next: {seconds_left}s", style="cyan")
     text.append("  |  ", style="dim")
     text.append("[t]", style="bold white")
-    text.append(" 단위  ", style="dim")
+    text.append(" 단위 ", style="dim")
     text.append("[m]", style="bold white")
-    text.append(" 비용/토큰/%  ", style="dim")
-    if chart_metric == "percent":
+    text.append(" 지표 ", style="dim")
+    if chart_metric in PERCENT_METRICS:
         text.append("[w]", style="bold white")
-        text.append(" 5h/주간  ", style="dim")
+        text.append(" 5h/주간 ", style="dim")
     text.append("[r]", style="bold white")
-    text.append(" Refresh  ", style="dim")
+    text.append(" Refresh ", style="dim")
     text.append("[q]", style="bold white")
     text.append(" Quit", style="dim")
     return text
@@ -1114,7 +1113,7 @@ def run_watch_mode(
                         active_window = TIME_WINDOWS[idx]
                 elif key in ("m", "M"):
                     active_metric = toggle_chart_metric(active_metric)
-                elif key in ("w", "W") and active_metric == "percent":
+                elif key in ("w", "W") and active_metric in PERCENT_METRICS:
                     active_limit = toggle_chart_limit(active_limit)
 
                 manual_refresh = key in ("r", "R")

@@ -11,11 +11,15 @@ from ai_usage_monitor.history import Sample
 from ai_usage_monitor.models import ProviderLocalStats, UsageGroup
 
 TIME_WINDOWS: tuple[str, ...] = ("1m", "5m", "10m", "30m", "1h", "12h", "1d")
-CHART_METRICS: tuple[str, ...] = ("cost", "tokens", "percent")
+# "percent": limit used up within each time unit; "percent-total": cumulative used percent at that time
+PERCENT_METRICS: tuple[str, ...] = ("percent", "percent-total")
+CHART_METRICS: tuple[str, ...] = ("cost", "tokens", *PERCENT_METRICS)
 CHART_LIMITS: tuple[str, ...] = ("5h", "weekly")
 LIMIT_LABELS: dict[str, str] = {"5h": "5시간", "weekly": "주간"}
-# A bucket with no sample keeps the previous value only if that sample is this recent (fetches run every 60s)
+# Samples this close together count as continuous recording (fetches run every 60s)
 CARRY_SECONDS = 180
+# A reset time that moves later by more than this may be a new limit window (smaller moves are jitter)
+RESET_JITTER_SECONDS = 60
 # Extra colors for a provider's second and later quota groups (Antigravity)
 EXTRA_GROUP_COLORS: tuple[str, ...] = ("bright_blue", "yellow", "bright_red")
 
@@ -73,9 +77,9 @@ def toggle_chart_limit(current: str) -> str:
 
 def nice_max_value(raw_max: float, metric: str) -> float:
     """Compute a clean auto-scaled upper bound for the Y axis."""
-    if metric == "percent":
-        return 100.0
     if raw_max <= 0.0:
+        if metric in PERCENT_METRICS:
+            return 1.0
         return 0.10 if metric == "cost" else 10_000.0
     exp = 10.0 ** math.floor(math.log10(raw_max))
     norm = raw_max / exp
@@ -86,8 +90,8 @@ def nice_max_value(raw_max: float, metric: str) -> float:
 
 
 def format_y_value(value: float, metric: str) -> str:
-    if metric == "percent":
-        return f"{round(value)}%"
+    if metric in PERCENT_METRICS:
+        return f"{round(value, 2):g}%"
 
     if metric == "cost":
         if value <= 0.0:
@@ -154,6 +158,26 @@ def _align_buckets(bucket_sec: int, n_buckets: int, now: datetime | None) -> tup
     return ref_now, current_bucket_start - (n_buckets - 1) * bucket_sec
 
 
+_Point = tuple[int, float, "int | None"]  # (epoch_sec, used_percent, reset_epoch)
+
+
+def _quota_points(
+    history: Sequence[Sample], groups: Sequence[UsageGroup], limit: str
+) -> tuple[dict[str, list[_Point]], dict[str, tuple[str, str]]]:
+    """Time-ordered samples of one limit per quota group, and {group_id: (provider, group name)}."""
+    providers = {g.provider for g in groups}
+    meta: dict[str, tuple[str, str]] = {
+        g.group_id: (g.provider, g.name) for g in groups if any(b.window == limit for b in g.buckets)
+    }
+    points: dict[str, list[_Point]] = {gid: [] for gid in meta}
+    for sample in history:  # sorted by time
+        if sample.provider not in providers or limit not in sample.buckets:
+            continue
+        meta.setdefault(sample.group_id, (sample.provider, sample.name))
+        points.setdefault(sample.group_id, []).append((sample.ts, *sample.buckets[limit]))
+    return points, meta
+
+
 def build_percent_series(
     history: Sequence[Sample],
     groups: Sequence[UsageGroup],
@@ -163,30 +187,20 @@ def build_percent_series(
     now: datetime | None = None,
     num_buckets: int = 32,
 ) -> tuple[dict[str, list[float | None]], datetime, dict[str, tuple[str, str]]]:
-    """Used-percent per quota group and bucket (last sample wins; None = no data).
+    """Cumulative used-percent per quota group and bucket (last sample wins; None = no data).
 
     Also returns the start time and {group_id: (provider, group name)}.
     """
     bucket_sec = WINDOW_SPECS.get(window, WINDOW_SPECS["1h"])[0]
     n_buckets = max(2, num_buckets)
     ref_now, first_start = _align_buckets(bucket_sec, n_buckets, now)
-
-    providers = {g.provider for g in groups}
-    meta: dict[str, tuple[str, str]] = {
-        g.group_id: (g.provider, g.name) for g in groups if any(b.window == limit for b in g.buckets)
-    }
-    points: dict[str, list[tuple[int, float, int | None]]] = {gid: [] for gid in meta}
-    for sample in history:  # sorted by time
-        if sample.provider not in providers or limit not in sample.buckets:
-            continue
-        meta.setdefault(sample.group_id, (sample.provider, sample.name))
-        points.setdefault(sample.group_id, []).append((sample.ts, *sample.buckets[limit]))
+    points, meta = _quota_points(history, groups, limit)
 
     series: dict[str, list[float | None]] = {}
     for gid, pts in points.items():
         values: list[float | None] = []
         pos = 0
-        last: tuple[int, float, int | None] | None = None
+        last: _Point | None = None
         for i in range(n_buckets):
             start = first_start + i * bucket_sec
             while pos < len(pts) and pts[pos][0] < start + bucket_sec:
@@ -199,6 +213,69 @@ def build_percent_series(
                 if ts >= start or carried:
                     value = pct
             values.append(value)
+        series[gid] = values
+
+    return series, datetime.fromtimestamp(first_start, tz=ref_now.tzinfo), meta
+
+
+def build_delta_series(
+    history: Sequence[Sample],
+    groups: Sequence[UsageGroup],
+    *,
+    window: str = "1h",
+    limit: str = "5h",
+    now: datetime | None = None,
+    num_buckets: int = 32,
+) -> tuple[dict[str, list[float | None]], datetime, dict[str, tuple[str, str]]]:
+    """Percent of the limit used up within each bucket, per quota group (None = unknown).
+
+    Computed from consecutive raw samples. A pair counts only if recording was continuous or the two
+    samples are in the same or neighbouring buckets; otherwise when the increase happened is unknown.
+    """
+    bucket_sec = WINDOW_SPECS.get(window, WINDOW_SPECS["1h"])[0]
+    n_buckets = max(2, num_buckets)
+    ref_now, first_start = _align_buckets(bucket_sec, n_buckets, now)
+    points, meta = _quota_points(history, groups, limit)
+
+    def index(ts: int) -> int:
+        return (ts - first_start) // bucket_sec
+
+    series: dict[str, list[float | None]] = {}
+    for gid, pts in points.items():
+        values: list[float | None] = [None] * n_buckets
+
+        def add(i: int, amount: float) -> None:
+            if 0 <= i < n_buckets:
+                values[i] = round((values[i] or 0.0) + amount, 2)
+
+        prev: _Point | None = None
+        high = 0.0  # highest percent seen in the current limit window, so dips are not counted twice
+        window_reset: int | None = None
+        for ts, pct, reset in pts:
+            if prev is None:
+                prev, high, window_reset = (ts, pct, reset), pct, reset
+                continue
+            prev_ts, prev_pct, _ = prev
+            moved = window_reset is not None and (reset is None or reset > window_reset + RESET_JITTER_SECONDS)
+            new_window = moved and (ts >= window_reset or pct < prev_pct)
+            used = pct if new_window else max(0.0, pct - high)
+
+            if ts - prev_ts <= CARRY_SECONDS or index(ts) - index(prev_ts) <= 1:
+                for i in range(max(0, index(prev_ts) + 1), min(n_buckets, index(ts))):
+                    add(i, 0.0)
+                add(index(ts), used)
+
+            if new_window:
+                high, window_reset = pct, reset
+            else:
+                high = max(high, pct)
+                window_reset = window_reset if window_reset is not None else reset
+            prev = (ts, pct, reset)
+
+        if prev is not None:  # the buckets right after the latest sample have used nothing yet
+            for i in range(max(0, index(prev[0]) + 1), n_buckets):
+                if prev[0] >= first_start + i * bucket_sec - CARRY_SECONDS:
+                    add(i, 0.0)
         series[gid] = values
 
     return series, datetime.fromtimestamp(first_start, tz=ref_now.tzinfo), meta
@@ -291,7 +368,7 @@ def render_usage_chart_section(
     history: Sequence[Sample] = (),
 ) -> list[Text | Rule]:
     """Render a multi-provider Braille line chart section for Rich."""
-    if not (groups if metric == "percent" else local_stats):
+    if not (groups if metric in PERCENT_METRICS else local_stats):
         return []
     if limit not in CHART_LIMITS:
         limit = "5h"
@@ -307,8 +384,9 @@ def render_usage_chart_section(
     # Each series: key -> values; labels: key -> (legend label, color)
     series: dict[str, list[float | None]]
     labels: dict[str, tuple[str, str]]
-    if metric == "percent":
-        series, start_dt, meta = build_percent_series(
+    if metric in PERCENT_METRICS:
+        build = build_delta_series if metric == "percent" else build_percent_series
+        series, start_dt, meta = build(
             history, groups, window=window, limit=limit, now=now, num_buckets=num_buckets
         )
         labels = _percent_labels_and_colors(meta)
@@ -359,7 +437,7 @@ def render_usage_chart_section(
             continue
         color = labels[provider][1]
         # A recorded 0% is data; for cost/tokens an all-zero series is drawn as inactive
-        has_data = metric == "percent" or peaks.get(provider, 0.0) > 0.0
+        has_data = metric in PERCENT_METRICS or peaks.get(provider, 0.0) > 0.0
         n_pts = len(values)
 
         coords: list[tuple[int, int] | None] = []
@@ -403,7 +481,8 @@ def render_usage_chart_section(
     metric_title = {
         "cost": "순간 비용 ($)",
         "tokens": "순간 사용량 (Tokens)",
-        "percent": f"사용률 % · {LIMIT_LABELS[limit]} 한도",
+        "percent": f"단위당 사용 % · {LIMIT_LABELS[limit]} 한도",
+        "percent-total": f"누적 사용률 % · {LIMIT_LABELS[limit]} 한도",
     }[metric]
     sections: list[Text | Rule] = [
         Text(""),
@@ -431,16 +510,17 @@ def render_usage_chart_section(
     for idx, (key, (label, color)) in enumerate(labels.items()):
         if idx > 0:
             legend_line.append("  ", style="dim")
-        if metric == "percent":
+        if metric == "percent-total":
             # Current value, not the peak
             latest = series[key][-1]
             value_str = "-" if latest is None else format_y_value(latest, metric)
         else:
-            value_str = format_y_value(peaks.get(key, 0.0), metric)
+            no_data = metric == "percent" and all(v is None for v in series[key])
+            value_str = "-" if no_data else format_y_value(peaks.get(key, 0.0), metric)
         legend_line.append("━━", style=color)
         legend_line.append(f" {label}", style="white")
         legend_line.append(f"({value_str})", style="dim")
-    if (not has_any) if metric == "percent" else raw_max <= 0.0:
+    if (not has_any) if metric in PERCENT_METRICS else raw_max <= 0.0:
         legend_line.append("  (기록 없음)", style="dim")
     sections.append(legend_line)
 

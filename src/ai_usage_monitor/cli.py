@@ -61,14 +61,14 @@ def build_parser() -> argparse.ArgumentParser:
         dest="chart_metric",
         choices=CHART_METRICS,
         default="cost",
-        help="Graph Y-axis metric: cost, tokens or percent of limit used (default: cost).",
+        help="Graph Y-axis metric: cost, tokens, percent (limit %% used per time unit) or percent-total (cumulative used %%) (default: cost).",
     )
     parser.add_argument(
         "--limit",
         dest="chart_limit",
         choices=CHART_LIMITS,
         default="5h",
-        help="Which limit the percent graph shows (default: 5h).",
+        help="Which limit the percent graphs show (default: 5h).",
     )
     parser.add_argument(
         "-v",

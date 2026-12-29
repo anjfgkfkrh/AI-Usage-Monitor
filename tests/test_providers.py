@@ -652,7 +652,8 @@ class ProviderParsingTests(unittest.TestCase):
         self.assertEqual(next_time_window("1m", -1), "1d")
         self.assertEqual(toggle_chart_metric("cost"), "tokens")
         self.assertEqual(toggle_chart_metric("tokens"), "percent")
-        self.assertEqual(toggle_chart_metric("percent"), "cost")
+        self.assertEqual(toggle_chart_metric("percent"), "percent-total")
+        self.assertEqual(toggle_chart_metric("percent-total"), "cost")
 
         # Verify relative Y-axis auto-scaling changes with peak values
         self.assertAlmostEqual(nice_max_value(0.12, "cost"), 0.15)

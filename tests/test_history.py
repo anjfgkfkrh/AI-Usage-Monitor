@@ -7,7 +7,10 @@ from unittest.mock import patch
 
 from ai_usage_monitor import history
 from ai_usage_monitor.chart import (
+    build_delta_series,
     build_percent_series,
+    format_y_value,
+    nice_max_value,
     render_usage_chart_section,
     toggle_chart_limit,
     toggle_chart_metric,
@@ -15,7 +18,7 @@ from ai_usage_monitor.chart import (
 from ai_usage_monitor.cli import build_parser
 from ai_usage_monitor.fetcher import fetch_usage_report, load_cached_usage_report
 from ai_usage_monitor.models import UsageBucket, UsageGroup
-from ai_usage_monitor.ui import _normalize_watch_key
+from ai_usage_monitor.ui import _make_watch_footer, _normalize_watch_key
 
 NOW = datetime(2026, 12, 7, 14, 0, 30, tzinfo=timezone.utc)
 NOW_TS = int(NOW.timestamp())
@@ -106,7 +109,7 @@ class PercentSeriesTest(unittest.TestCase):
 class PercentChartTest(unittest.TestCase):
     def render(self, samples, groups, **kw):
         return render_usage_chart_section(
-            {}, metric="percent", groups=groups, history=samples, now=NOW, window="1m",
+            {}, metric=kw.pop("metric", "percent-total"), groups=groups, history=samples, now=NOW, window="1m",
             console_width=100, **kw,
         )
 
@@ -120,7 +123,7 @@ class PercentChartTest(unittest.TestCase):
         ]
         text = "\n".join(getattr(s, "plain", str(getattr(s, "title", ""))) for s in self.render(samples, groups))
         self.assertIn("5시간", text)
-        self.assertIn("100%", text)
+        self.assertIn("50%", text)  # axis top follows the visible maximum (42 -> 50)
         self.assertIn("AG Gemini(42%)", text)
         self.assertIn("AG 3P(-)", text)
         self.assertLess(text.index("AG Gemini"), text.index("AG 3P"))
@@ -129,11 +132,85 @@ class PercentChartTest(unittest.TestCase):
         text = "\n".join(getattr(s, "plain", "") for s in self.render([], [group()]))
         self.assertIn("기록 없음", text)
 
+    def test_delta_legend_shows_peak_and_small_values_keep_decimals(self):
+        samples = [sample(120, 10.0), sample(60, 11.5), sample(0, 12.0)]
+        text = "\n".join(
+            getattr(s, "plain", str(getattr(s, "title", ""))) for s in self.render(samples, [group()], metric="percent")
+        )
+        self.assertIn("단위당", text)
+        self.assertIn("Claude(1.5%)", text)
+        self.assertIn("0.75%", text)  # middle tick of a 1.5% axis
+
+    def test_axis_scales_to_data(self):
+        for metric in ("percent", "percent-total"):
+            self.assertEqual(nice_max_value(37.0, metric), 40.0)
+            self.assertEqual(nice_max_value(0.0, metric), 1.0)
+        self.assertEqual(nice_max_value(230.0, "percent"), 250.0)
+        self.assertEqual(format_y_value(0.75, "percent"), "0.75%")
+        self.assertEqual(format_y_value(40.0, "percent-total"), "40%")
+
+
+class DeltaSeriesTest(unittest.TestCase):
+    R = NOW_TS + 3600
+
+    def series(self, samples, window="1m", buckets=10):
+        out, _, _ = build_delta_series(samples, [group()], window=window, limit="5h", now=NOW, num_buckets=buckets)
+        return out["claude"]
+
+    def total(self, samples, **kw):
+        return sum(v for v in self.series(samples, **kw) if v is not None)
+
+    def test_increase_per_unit_first_sample_is_baseline(self):
+        values = self.series([sample(120, 10.0), sample(60, 15.0), sample(0, 18.0)])
+        self.assertEqual(values[-3:], [None, 5.0, 3.0])
+
+    def test_reset_counts_the_new_window_whether_lower_or_higher(self):
+        for after in (2.0, 30.0):
+            samples = [sample(60, 5.0, reset=NOW_TS - 30), sample(0, after, reset=self.R + 18000)]
+            self.assertEqual(self.series(samples)[-1], after)
+        early = [sample(60, 50.0, reset=self.R), sample(0, 4.0, reset=self.R + 18000)]
+        self.assertEqual(self.series(early)[-1], 4.0)
+        idle = [sample(120, 50.0, reset=self.R), sample(60, 0.0), sample(0, 6.0, reset=self.R + 18000)]
+        self.assertEqual(self.series(idle)[-2:], [0.0, 6.0])
+
+    def test_reset_jitter_and_small_dips_are_not_recounted(self):
+        jitter = [sample(60, 40.0, reset=self.R), sample(0, 41.0, reset=self.R + 90)]
+        self.assertEqual(self.series(jitter)[-1], 1.0)
+        dip = [sample(120, 40.0, reset=self.R), sample(60, 39.0, reset=self.R + 1), sample(0, 40.0, reset=self.R)]
+        self.assertEqual(self.total(dip), 0.0)
+
+    def test_long_gap_is_left_out(self):
+        values = self.series([sample(600, 10.0), sample(0, 50.0)])
+        self.assertIsNone(values[-1])
+        self.assertEqual(self.total([sample(600, 10.0), sample(60, 50.0), sample(0, 51.0)]), 1.0)
+
+    def test_skipped_and_trailing_buckets_are_zero_not_gaps(self):
+        self.assertEqual(self.series([sample(150, 10.0), sample(0, 12.0)])[-3:], [None, 0.0, 2.0])
+        self.assertEqual(self.series([sample(150, 10.0), sample(90, 12.0)])[-2:], [2.0, 0.0])
+
+    def test_hourly_thinned_samples_and_sum_over_100(self):
+        hourly = [sample(7200, 10.0), sample(3600, 20.0), sample(0, 35.0)]
+        self.assertEqual(self.series(hourly, window="1h")[-2:], [10.0, 15.0])
+        reset = NOW_TS - 7200
+        samples = [sample(10800, 0.0, reset=reset), sample(10740, 90.0, reset=reset),
+                   sample(10680, 90.0, reset=reset)]
+        samples += [sample(7100, 80.0, reset=self.R), sample(7040, 90.0, reset=self.R)]
+        self.assertGreater(max(v for v in self.series(samples, window="1d") if v is not None), 100.0)
+
+
+class FooterTest(unittest.TestCase):
+    def test_footer_fits_80_columns(self):
+        for metric in ("cost", "percent", "percent-total"):
+            for refreshing in (False, True):
+                footer = _make_watch_footer(60, refreshing=refreshing, chart_metric=metric, refresh_progress=(1, 3))
+                self.assertLessEqual(footer.cell_len, 74, footer.plain)
+
 
 class ControlsTest(unittest.TestCase):
     def test_toggles_cli_and_keys(self):
         self.assertEqual(toggle_chart_metric("tokens"), "percent")
-        self.assertEqual(toggle_chart_metric("percent"), "cost")
+        self.assertEqual(toggle_chart_metric("percent"), "percent-total")
+        self.assertEqual(toggle_chart_metric("percent-total"), "cost")
         self.assertEqual(toggle_chart_limit("5h"), "weekly")
         self.assertEqual(toggle_chart_limit("weekly"), "5h")
         args = build_parser().parse_args(["--metric", "percent", "--limit", "weekly"])
