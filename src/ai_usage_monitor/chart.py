@@ -208,7 +208,7 @@ def _percent_labels_and_colors(meta: Mapping[str, tuple[str, str]]) -> dict[str,
     """{group_id: (short legend label, color)}."""
     short = {"claude": "Claude", "codex": "GPT", "antigravity": "Antigravity"}
     by_provider: dict[str, list[str]] = {}
-    for gid in sorted(meta):
+    for gid in meta:  # report order, so legend and colors match the gauges above
         by_provider.setdefault(meta[gid][0], []).append(gid)
 
     result: dict[str, tuple[str, str]] = {}
@@ -218,8 +218,8 @@ def _percent_labels_and_colors(meta: Mapping[str, tuple[str, str]]) -> dict[str,
             label = short.get(provider, provider)
             name = meta[gid][1]
             if "—" in name:
-                suffix = name.split("—", 1)[1].strip()
-                label = suffix if provider == "antigravity" else f"{label} {suffix}"
+                suffix = name.split("—", 1)[1].strip().removesuffix(" models").removesuffix(" Models")
+                label = f"{'AG' if provider == 'antigravity' else label} {suffix}"
             color = base_color if idx == 0 else EXTRA_GROUP_COLORS[(idx - 1) % len(EXTRA_GROUP_COLORS)]
             result[gid] = (label, color)
     return result

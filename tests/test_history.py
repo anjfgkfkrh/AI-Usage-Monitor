@@ -121,8 +121,9 @@ class PercentChartTest(unittest.TestCase):
         text = "\n".join(getattr(s, "plain", str(getattr(s, "title", ""))) for s in self.render(samples, groups))
         self.assertIn("5시간", text)
         self.assertIn("100%", text)
-        self.assertIn("Gemini(42%)", text)
-        self.assertIn("3P(-)", text)
+        self.assertIn("AG Gemini(42%)", text)
+        self.assertIn("AG 3P(-)", text)
+        self.assertLess(text.index("AG Gemini"), text.index("AG 3P"))
 
     def test_empty_history_says_no_record(self):
         text = "\n".join(getattr(s, "plain", "") for s in self.render([], [group()]))
