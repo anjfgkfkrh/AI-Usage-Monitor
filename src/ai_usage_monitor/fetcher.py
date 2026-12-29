@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from ai_usage_monitor.history import HISTORY_FILE_NAME, append_samples, load_history
 from ai_usage_monitor.local_stats import collect_local_usage_stats
 from ai_usage_monitor.models import UsageGroup, UsageReport
 from ai_usage_monitor.providers import (
@@ -147,6 +148,7 @@ def load_cached_usage_report(
             groups=ordered_groups,
             cached=bool(any_timestamps),
             local_stats=local_stats,
+            usage_history=load_history(c_path.parent / HISTORY_FILE_NAME) if include_local_stats else [],
         ),
         needs_refresh and bool(targets),
     )
@@ -240,6 +242,11 @@ def fetch_usage_report(
                 }
         updated_cache["providers"] = stored
         _save_report_cache(c_path, updated_cache)
+        append_samples(
+            c_path.parent / HISTORY_FILE_NAME,
+            [g for key in to_fetch for g in results.get(key, [])],
+            now_ts,
+        )
 
     ordered_groups: list[UsageGroup] = []
     for key in targets:
@@ -263,4 +270,5 @@ def fetch_usage_report(
         groups=ordered_groups,
         cached=all_from_cache,
         local_stats=local_stats,
+        usage_history=load_history(c_path.parent / HISTORY_FILE_NAME) if include_local_stats else [],
     )

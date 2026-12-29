@@ -22,6 +22,7 @@ from ai_usage_monitor.chart import (
     TIME_WINDOWS,
     next_time_window,
     render_usage_chart_section,
+    toggle_chart_limit,
     toggle_chart_metric,
 )
 from ai_usage_monitor.models import ProviderLocalStats, TokenWindowStats, UsageGroup, UsageReport
@@ -389,6 +390,7 @@ def build_report_renderable(
     *,
     chart_window: str = "1h",
     chart_metric: str = "cost",
+    chart_limit: str = "5h",
     chart_now: datetime | None = None,
     console_width: int | None = None,
     console_height: int | None = None,
@@ -452,6 +454,9 @@ def build_report_renderable(
         now=chart_now or datetime.now(timezone.utc),
         console_width=console_width,
         height=chart_height,
+        limit=chart_limit,
+        groups=report.groups,
+        history=report.usage_history,
     )
     if compact and chart_sections and isinstance(chart_sections[0], Text) and chart_sections[0].plain == "":
         chart_sections = chart_sections[1:]
@@ -486,6 +491,7 @@ def print_report(
     *,
     chart_window: str = "1h",
     chart_metric: str = "cost",
+    chart_limit: str = "5h",
 ) -> None:
     target = console or Console()
     target.print(
@@ -493,6 +499,7 @@ def print_report(
             report,
             chart_window=chart_window,
             chart_metric=chart_metric,
+            chart_limit=chart_limit,
             console_width=target.width,
         )
     )
@@ -502,6 +509,7 @@ def _make_watch_footer(
     seconds_left: int,
     refreshing: bool = False,
     refresh_progress: tuple[int, int] | None = None,
+    chart_metric: str = "cost",
 ) -> Text:
     text = Text()
     if refreshing:
@@ -518,7 +526,10 @@ def _make_watch_footer(
     text.append("[t]", style="bold white")
     text.append(" 단위  ", style="dim")
     text.append("[m]", style="bold white")
-    text.append(" 비용/토큰  ", style="dim")
+    text.append(" 비용/토큰/%  ", style="dim")
+    if chart_metric == "percent":
+        text.append("[w]", style="bold white")
+        text.append(" 5h/주간  ", style="dim")
     text.append("[r]", style="bold white")
     text.append(" Refresh  ", style="dim")
     text.append("[q]", style="bold white")
@@ -547,6 +558,7 @@ def build_watch_frame(
     refreshing: bool,
     chart_window: str,
     chart_metric: str,
+    chart_limit: str = "5h",
     console: Console,
     scroll_offset: int,
     refresh_progress: tuple[int, int] | None = None,
@@ -559,12 +571,14 @@ def build_watch_frame(
         seconds_left,
         refreshing=refreshing,
         refresh_progress=refresh_progress,
+        chart_metric=chart_metric,
     )
     full_panel_with_footer = build_report_renderable(
         report,
         footer,
         chart_window=chart_window,
         chart_metric=chart_metric,
+        chart_limit=chart_limit,
         console_width=console.width,
         console_height=None,
         loading=refreshing,
@@ -581,6 +595,7 @@ def build_watch_frame(
         None,
         chart_window=chart_window,
         chart_metric=chart_metric,
+        chart_limit=chart_limit,
         console_width=console.width,
         console_height=None,
         loading=refreshing,
@@ -612,6 +627,11 @@ _LAYOUT_KEY_MAP: dict[str, str] = {
     "\u110a": "t",
     "\u11ba": "t",
     "\u11bb": "t",
+    "ㅈ": "w",
+    "ㅉ": "w",
+    "\u110c": "w",
+    "\u110d": "w",
+    "\u11bd": "w",
     "ㅡ": "m",
     "\u1173": "m",
     "ㅓ": "j",
@@ -628,6 +648,10 @@ _LAYOUT_KEY_MAP: dict[str, str] = {
     "К": "r",
     "е": "t",
     "Е": "t",
+    "ц": "w",
+    "Ц": "w",
+    "ς": "w",
+    "ص": "w",
     "ь": "m",
     "Ь": "m",
     "о": "j",
@@ -900,6 +924,7 @@ def run_watch_mode(
     | None = None,
     chart_window: str = "1h",
     chart_metric: str = "cost",
+    chart_limit: str = "5h",
     local_refresh_interval: float = LOCAL_GRAPH_REFRESH_SECONDS,
 ) -> None:
     target = console or Console()
@@ -909,6 +934,7 @@ def run_watch_mode(
     mouse_enabled = False
     active_window = chart_window
     active_metric = chart_metric
+    active_limit = chart_limit
     scroll_offset = 0
 
     wake_r, wake_w = os.pipe()
@@ -990,6 +1016,7 @@ def run_watch_mode(
             refresh_progress=refresh_progress,
             chart_window=active_window,
             chart_metric=active_metric,
+            chart_limit=active_limit,
             console=target,
             scroll_offset=scroll_offset,
         )
@@ -1042,6 +1069,7 @@ def run_watch_mode(
                     refresh_progress=refresh_progress,
                     chart_window=active_window,
                     chart_metric=active_metric,
+                    chart_limit=active_limit,
                     console=target,
                     scroll_offset=scroll_offset,
                 )
@@ -1086,6 +1114,8 @@ def run_watch_mode(
                         active_window = TIME_WINDOWS[idx]
                 elif key in ("m", "M"):
                     active_metric = toggle_chart_metric(active_metric)
+                elif key in ("w", "W") and active_metric == "percent":
+                    active_limit = toggle_chart_limit(active_limit)
 
                 manual_refresh = key in ("r", "R")
                 now_mono = time.monotonic()

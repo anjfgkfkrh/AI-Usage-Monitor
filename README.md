@@ -51,6 +51,9 @@ ai-usage
 # 실시간 자동 갱신 대시보드 (1분 단위 고정, r: 즉시 새로고침, q: 종료)
 ai-usage --watch
 
+# 그래프를 사용률 %로 보기 (--limit weekly: 주간 한도)
+ai-usage --watch --metric percent
+
 # AI 에이전트 / 스크립트용 JSON 출력 (60초 이내 재호출 시 직전 조회 결과 반환)
 ai-usage --json
 
@@ -61,6 +64,11 @@ ai-usage --json --force
 ai-usage --json --provider claude
 ai-usage -p gpt -p gemini
 ```
+
+## 그래프
+`--watch`에서 `m`: 비용 → 토큰 → 사용률 %, `w`: 사용률 %에서 5시간/주간 한도 전환.
+
+사용률 %는 과거 기록을 제공하는 곳이 없어, 새로 조회할 때마다 `~/.cache/ai-usage-monitor/usage_history.jsonl`에 직접 기록합니다. `ai-usage`나 MCP 서버가 조회하지 않은 시간은 빈 구간이 됩니다. 2일이 지난 기록은 1시간 간격으로 줄이고 90일까지 보관합니다(파일이 5MB를 넘을 때 정리). Claude의 모델별 주간 한도는 그래프에 표시하지 않습니다.
 
 ## 데이터 소스 (Zero-config)
 - **Claude**: `~/.claude/.credentials.json` (macOS는 Keychain `Claude Code-credentials`) → Anthropic OAuth Usage API
