@@ -18,3 +18,11 @@ dist/
 # OS / editor files
 .DS_Store
 *.swp
+
+# agentflow records
+work/
+.agentflow/*
+!.agentflow/flows/
+!.agentflow/roles/
+!.agentflow/methods/
+!.agentflow/runtimes/
