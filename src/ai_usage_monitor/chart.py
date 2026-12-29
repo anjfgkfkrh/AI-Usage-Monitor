@@ -269,7 +269,8 @@ def build_delta_series(
                 high, window_reset = pct, reset
             else:
                 high = max(high, pct)
-                window_reset = window_reset if window_reset is not None else reset
+                if reset is not None:  # while a limit is unused, some providers report a reset time that keeps moving
+                    window_reset = reset if window_reset is None else max(window_reset, reset)
             prev = (ts, pct, reset)
 
         if prev is not None:  # the buckets right after the latest sample have used nothing yet

@@ -179,6 +179,16 @@ class DeltaSeriesTest(unittest.TestCase):
         dip = [sample(120, 40.0, reset=self.R), sample(60, 39.0, reset=self.R + 1), sample(0, 40.0, reset=self.R)]
         self.assertEqual(self.total(dip), 0.0)
 
+    def test_reset_time_moving_while_unused_is_not_a_later_reset(self):
+        # Unused: reset = now + 5h on every fetch. The window starts 10 minutes in; the first reset time seen
+        # then passes in the middle of that window and must not add the whole used percent again.
+        samples = [sample(60 * m, 0.0, reset=NOW_TS - 60 * m + 18000) for m in range(301, 291, -1)]
+        start = NOW_TS - 291 * 60
+        samples += [sample(60 * m, (291 - m) * 0.2, reset=start + 18000) for m in range(291, -1, -1)]
+        values = [v for v in self.series(samples, buckets=310) if v is not None]
+        self.assertEqual(max(values), 0.2)
+        self.assertAlmostEqual(sum(values), samples[-1].buckets["5h"][0], places=1)
+
     def test_long_gap_is_left_out(self):
         values = self.series([sample(600, 10.0), sample(0, 50.0)])
         self.assertIsNone(values[-1])
