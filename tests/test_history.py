@@ -171,8 +171,10 @@ class PercentChartTest(unittest.TestCase):
         ]
         alone = self.plot_colors(rising, groups)
         both = self.plot_colors(flat + rising, groups)
-        self.assertEqual(set(both.values()), {"bright_magenta", "bright_green"})
-        self.assertTrue(set(alone) <= set(both))
+        # The flat line runs along one row and the steep line crosses it with more dots in that cell
+        shared = [(row, col) for row, col in alone if both.get((row, col - 1)) == "bright_magenta"]
+        self.assertTrue(shared)
+        self.assertEqual({both[c] for c in shared}, {"bright_green"})
 
     def test_axis_scales_to_data(self):
         for metric in ("percent", "percent-total"):
