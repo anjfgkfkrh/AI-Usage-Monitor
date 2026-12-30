@@ -141,6 +141,41 @@ class PercentChartTest(unittest.TestCase):
         self.assertIn("Claude(1.5%)", text)
         self.assertIn("0.75%", text)  # middle tick of a 1.5% axis
 
+    def plot_colors(self, samples, groups):
+        """{(row, column): color} of the drawn dots above the baseline."""
+        rows = [s for s in self.render(samples, groups) if getattr(s, "plain", "").find("│") >= 0]
+        cells = {}
+        for row, line in enumerate(rows[:-1]):  # the last row is the baseline
+            for span in line.spans:
+                for col in range(span.start, span.end):
+                    if "\u2800" < line.plain[col] <= "\u28ff":
+                        cells[row, col] = str(span.style)
+        return cells
+
+    def test_overlapping_lines_keep_one_original_color(self):
+        groups = [group(), group(gid="codex", name="GPT", provider="codex")]
+        samples = [
+            history.Sample(NOW_TS - age, g.provider, g.group_id, g.name, {"5h": (40.0, None)})
+            for age in (60, 0)
+            for g in groups
+        ]
+        colors = self.plot_colors(samples, groups)
+        self.assertTrue(colors)
+        self.assertEqual(set(colors.values()), {"bright_magenta"})  # equal dots: the earlier legend entry
+
+    def test_shared_cell_takes_the_color_of_the_line_with_more_dots(self):
+        groups = [group(), group(gid="codex", name="GPT", provider="codex")]
+        flat = [history.Sample(NOW_TS - a, "claude", "claude", "Claude", {"5h": (50.0, None)}) for a in (60, 0)]
+        rising = [
+            history.Sample(NOW_TS - a, "codex", "codex", "GPT", {"5h": (v, None)}) for a, v in ((60, 0.0), (0, 100.0))
+        ]
+        alone = self.plot_colors(rising, groups)
+        both = self.plot_colors(flat + rising, groups)
+        # The flat line runs along one row and the steep line crosses it with more dots in that cell
+        shared = [(row, col) for row, col in alone if both.get((row, col - 1)) == "bright_magenta"]
+        self.assertTrue(shared)
+        self.assertEqual({both[c] for c in shared}, {"bright_green"})
+
     def test_axis_scales_to_data(self):
         for metric in ("percent", "percent-total"):
             self.assertEqual(nice_max_value(37.0, metric), 40.0)
