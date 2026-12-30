@@ -419,11 +419,11 @@ def render_usage_chart_section(
     pw = max(16, plot_width * 2)
     ph = max(8, height * 4)
 
-    # Per-cell bitmask and active provider tracking
+    # Per-cell bitmask, and each series' own above-baseline dots for picking the cell color
     cell_bits: list[list[int]] = [[0] * plot_width for _ in range(height)]
     cell_color: list[list[str | None]] = [[None] * plot_width for _ in range(height)]
-    cell_active_providers: list[list[set[str]]] = [
-        [set() for _ in range(plot_width)] for _ in range(height)
+    cell_series_bits: list[list[dict[str, int]]] = [
+        [{} for _ in range(plot_width)] for _ in range(height)
     ]
 
     # Draw zero-only providers first so active curves always take color priority
@@ -470,13 +470,18 @@ def render_usage_chart_section(
             bit = _BRAILLE_BITS[py % 4][px % 2]
             cell_bits[cy][cx] |= bit
             if has_data and py < ph - 1:
-                cell_active_providers[cy][cx].add(provider)
-                if len(cell_active_providers[cy][cx]) > 1:
-                    cell_color[cy][cx] = "bold white"
-                else:
-                    cell_color[cy][cx] = color
+                cell_series_bits[cy][cx][provider] = cell_series_bits[cy][cx].get(provider, 0) | bit
             elif cell_color[cy][cx] is None:
                 cell_color[cy][cx] = color if has_data else "bright_black"
+
+    # A cell has one color: the series with the most dots in it wins, ties go to the earlier legend entry
+    legend_order = list(labels)
+    for cy in range(height):
+        for cx in range(plot_width):
+            dots = cell_series_bits[cy][cx]
+            if dots:
+                top = max(dots, key=lambda k: (dots[k].bit_count(), -legend_order.index(k)))
+                cell_color[cy][cx] = labels[top][1]
 
     # Build Rich renderables
     metric_title = {
